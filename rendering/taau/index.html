@@ -16,6 +16,58 @@
         display: block;
         touch-action: none;
       }
+      /* the split between multisampling and TAAU: a strip to drag, with a pill handle and each side's label; the render
+         draws the line itself */
+      #split {
+        position: fixed;
+        top: 0;
+        bottom: 0;
+        left: 50%;
+        width: 24px;
+        margin-left: -12px;
+        cursor: ew-resize;
+        touch-action: none;
+        outline: none;
+      }
+      #split::after {
+        content: '';
+        position: absolute;
+        top: 50%;
+        left: 50%;
+        width: 14px;
+        height: 36px;
+        margin: -18px 0 0 -7px;
+        border-radius: 7px;
+        background: rgb(255 255 255 / 0.9);
+        box-shadow: 0 1px 4px rgb(0 0 0 / 0.4);
+      }
+      #split:focus-visible::after {
+        outline: 2px solid #fff;
+        outline-offset: 2px;
+      }
+      /* placed beside the line by the script, and kept on screen */
+      #split .side {
+        position: fixed;
+        top: 60px; /* below the stats panel */
+        padding: 3px 8px;
+        border-radius: 4px;
+        background: rgb(0 0 0 / 0.45);
+        -webkit-backdrop-filter: blur(20px) saturate(1.3);
+        backdrop-filter: blur(20px) saturate(1.3);
+        color: #fff;
+        font: 500 12px/1.4 system-ui, sans-serif;
+        white-space: nowrap;
+        pointer-events: none;
+      }
+      /* the left label is a button: it switches three.js's anti-aliasing on that side */
+      #split .left {
+        border: 0;
+        cursor: pointer;
+        pointer-events: auto;
+      }
+      #split .left:hover {
+        background: rgb(0 0 0 / 0.6);
+      }
     </style>
     <script type="importmap">
       {
@@ -33,9 +85,13 @@
   </head>
   <body>
     <loading-screen style="--background: #a9b4bf; --color: #2c3138"></loading-screen>
+    <div id="split" role="slider" tabindex="0" aria-label="Split between the left side and TAAU" aria-valuemin="0" aria-valuemax="100" aria-valuenow="50">
+      <button class="side left" type="button" title="Switch three.js's anti-aliasing on or off"></button>
+      <span class="side right"></span>
+    </div>
     <script type="module">
       import * as THREE from 'three/webgpu'
-      import { color, mix, mrt, mx_fractal_noise_float, mx_noise_float, output, pass, renderOutput, smoothstep, texture, uv, vec2, vec3, vec4, velocity } from 'three/tsl'
+      import { color, mix, mrt, mx_fractal_noise_float, mx_noise_float, output, pass, renderOutput, screenSize, screenUV, smoothstep, texture, uniform, uv, vec2, vec3, vec4, velocity } from 'three/tsl'
       import { OrbitControls } from 'three/addons/controls/OrbitControls.js'
       import { SkyMesh } from 'three/addons/objects/SkyMesh.js'
       import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js'
@@ -48,21 +104,20 @@
       const loading = document.querySelector('loading-screen')
 
       const params = {
-        taau: true, // off, the scene renders at the output's resolution without MSAA: aliased
-        renderPixelRatio: 2, // TAAU's input, in pixels per CSS pixel: below the screen's, it upscales
+        split: 0.5, // the share of the width, from the left, that shows the left side instead of TAAU
         swing: 1, // the pendulums' playback rate
         spin: 0, // the sculpture's turn, in rad/s: its front and back rods cross each other's motion, which TAAU blurs
         drift: 0, // the camera's sway, in OrbitControls' autoRotateSpeed
-        exposure: 0.62,
-        fov: 32,
       }
-      const MAX_PIXEL_RATIO = 2 // the output's pixels per CSS pixel at most
+      // the output's pixels per CSS pixel at most; temporary: ?pixelRatio=1 caps it, to compare as on a 1× screen
+      const MAX_PIXEL_RATIO = Number(new URLSearchParams(location.search).get('pixelRatio') ?? 2)
+      const RENDER_PIXEL_RATIO = 1 // the scene's pixels per CSS pixel: below the output's, TAAU upscales it
 
-      const renderer = new THREE.WebGPURenderer({ antialias: false }) // TAAU anti-aliases
+      const renderer = new THREE.WebGPURenderer({ antialias: false }) // each side's pass anti-aliases
       renderer.setPixelRatio(Math.min(window.devicePixelRatio, MAX_PIXEL_RATIO))
       renderer.setSize(window.innerWidth, window.innerHeight)
       renderer.toneMapping = THREE.AgXToneMapping
-      renderer.toneMappingExposure = params.exposure
+      renderer.toneMappingExposure = 0.62
       renderer.shadowMap.enabled = true
       renderer.shadowMap.type = THREE.PCFShadowMap
       document.body.appendChild(renderer.domElement)
@@ -75,17 +130,11 @@
       const scene = new THREE.Scene()
       scene.fog = new THREE.FogExp2('#c6d1dc', 0.006) // the haze toward the horizon
 
-      const camera = new THREE.PerspectiveCamera(params.fov, window.innerWidth / window.innerHeight, 0.1, 2000)
+      const camera = new THREE.PerspectiveCamera(32, window.innerWidth / window.innerHeight, 0.1, 2000)
       camera.position.set(1.2, 2.2, 5.3)
       const controls = new OrbitControls(camera, renderer.domElement)
       controls.target.set(0, 1, -0.45)
       controls.enableDamping = true
-      // in front of the backdrop, which then fills the view
-      controls.minDistance = 2
-      controls.maxDistance = 11
-      controls.minAzimuthAngle = -0.65
-      controls.maxAzimuthAngle = 0.65
-      controls.maxPolarAngle = THREE.MathUtils.degToRad(85)
       controls.update()
       // The drift sways the view about where it starts, slowly: under a pixel a frame, where aliasing crawls.
       const DRIFT_CENTER = controls.getAzimuthalAngle()
@@ -294,7 +343,13 @@
       pmrem.dispose()
       for (const object of props) object.visible = true
 
-      // ---- Post-processing: TAAU ----
+      // ---- Post-processing: TAAU off (or native 4× MSAA) left of the split, TAAU right of it ----
+
+      // The left side renders from a copy of the camera that TAAU's jitter leaves still, and only its share of the width:
+      // TAAU off is TAAU's input as is, stretched to the output; native MSAA renders at the output's resolution.
+      const stillCamera = camera.clone()
+      const plainPass = pass(scene, stillCamera, { samples: 0 })
+      const multisampledPass = pass(scene, stillCamera, { samples: 4 })
 
       // Rendered jittered, at or below the output's resolution and without MSAA; TAAU resolves it at the output's.
       const scenePass = pass(scene, camera, { samples: 0 })
@@ -302,47 +357,141 @@
       const sceneColor = scenePass.getTextureNode('output')
       const taauNode = taau(sceneColor, scenePass.getTextureNode('depth'), scenePass.getTextureNode('velocity'), camera)
 
-      // renderOutput() tone-maps either path the same. Off, the TAAU node leaves the graph, and with it the jitter.
+      // Each pixel shows one side; renderOutput() tone-maps both the same. At either edge only that side renders, so the
+      // stats read its cost alone.
+      const splitShare = uniform(params.split)
+      const taauColor = taauNode.getTextureNode()
+      // the line, drawn after both sides resolve so it neither jitters nor smears: white, in a faint shade
+      const lineDistance = screenUV.x.sub(splitShare).abs().mul(screenSize.x)
+      let outputs = null
+      // The left side: TAAU's input as is, stretched to the output ('off'), or three.js's own anti-aliasing, 4× MSAA at the
+      // output's resolution ('msaa'). Clicking its label picks one; until then it's 'off' while TAAU upscales, 'msaa' if not.
+      let left = null
+      let leftChoice = null
+      function buildOutputs() {
+        const leftColor = left === 'msaa' ? multisampledPass.getTextureNode() : plainPass.getTextureNode()
+        const sides = renderOutput(screenUV.x.lessThan(splitShare).select(leftColor, taauColor))
+        const shaded = mix(sides, vec4(0, 0, 0, 1), smoothstep(1, 3, lineDistance).oneMinus().mul(0.35))
+        outputs = {
+          left: renderOutput(leftColor),
+          split: mix(shaded, vec4(1), smoothstep(0.4, 1.2, lineDistance).oneMinus()),
+          taau: renderOutput(taauColor),
+        }
+      }
       const pipeline = new THREE.RenderPipeline(renderer)
       pipeline.outputColorTransform = false
+      let shown = null
       function setOutput() {
-        if (params.taau) taauNode.resetHistory() // back in the output graph: the history is stale
-        pipeline.outputNode = renderOutput(params.taau ? taauNode.getTextureNode() : sceneColor)
+        const next = params.split >= 1 ? 'left' : params.split <= 0 ? 'taau' : 'split'
+        if (next === shown) return
+        if (shown === 'left') taauNode.resetHistory() // back in the output graph: the history is stale
+        shown = next
+        pipeline.outputNode = outputs[next]
         pipeline.needsUpdate = true
-        setSampling()
       }
-      // Without TAAU, the scene renders at the output's resolution.
+
+      // ---- The split ----
+
+      const split = document.querySelector('#split')
+      const [leftLabel, taauLabel] = split.querySelectorAll('.side')
+      // a click on the left label switches that side, without moving the split
+      leftLabel.addEventListener('pointerdown', (event) => event.stopPropagation())
+      leftLabel.addEventListener('click', () => {
+        leftChoice = left === 'msaa' ? 'off' : 'msaa'
+        setSampling()
+      })
+      // Each label sits beside the line on its side. Near an edge it stays on screen, and the other one moves along.
+      const LABEL_GAP = 12 // px from the line and from the screen's edge
+      function layoutSplit() {
+        const width = window.innerWidth
+        const line = params.split * width
+        const leftWidth = leftLabel.offsetWidth
+        const rightWidth = taauLabel.offsetWidth
+        let leftX = Math.max(line - LABEL_GAP - leftWidth, LABEL_GAP)
+        let rightX = Math.min(line + LABEL_GAP, width - LABEL_GAP - rightWidth)
+        const overlap = leftX + leftWidth + LABEL_GAP - rightX
+        if (overlap > 0) {
+          if (line < width / 2) rightX += overlap
+          else leftX -= overlap
+        }
+        leftLabel.style.left = `${leftX}px`
+        taauLabel.style.left = `${rightX}px`
+      }
+      function setSplit(share) {
+        params.split = THREE.MathUtils.clamp(share, 0, 1)
+        splitShare.value = params.split
+        split.style.left = `${params.split * 100}%`
+        split.setAttribute('aria-valuenow', Math.round(params.split * 100))
+        layoutSplit()
+        setOutput()
+      }
+      // the split snaps to an edge within a few pixels of it
+      const shareAt = (x) => (x < 8 ? 0 : x > window.innerWidth - 8 ? 1 : x / window.innerWidth)
+      split.addEventListener('pointerdown', (event) => {
+        split.setPointerCapture(event.pointerId)
+        setSplit(shareAt(event.clientX))
+      })
+      split.addEventListener('pointermove', (event) => {
+        if (split.hasPointerCapture(event.pointerId)) setSplit(shareAt(event.clientX))
+      })
+      split.addEventListener('keydown', (event) => {
+        const step = { ArrowLeft: -0.05, ArrowRight: 0.05 }[event.key]
+        if (step === undefined) return
+        event.preventDefault()
+        setSplit(Math.round((params.split + step) * 20) / 20)
+      })
+
+      // A side that renders below the output's pixel ratio says so: TAAU off and on upscale the same input.
+      const formatRatio = (ratio) => +ratio.toFixed(2)
+      function setLabels() {
+        const outputRatio = renderer.getPixelRatio()
+        const inputRatio = Math.min(RENDER_PIXEL_RATIO, outputRatio)
+        // a phone fits only the ratios
+        const ratio = window.innerWidth < 600 ? '' : 'pixel ratio '
+        const upscales = inputRatio < outputRatio
+        const upscale = upscales ? ` · ${ratio}${formatRatio(inputRatio)} → ${formatRatio(outputRatio)}` : ''
+        const native = upscales ? ` · ${ratio}${formatRatio(outputRatio)}` : ''
+        const input = upscales ? ` · ${ratio}${formatRatio(inputRatio)}` : ''
+        leftLabel.textContent = left === 'msaa' ? `Native 4× MSAA${native}` : `TAAU off${input}`
+        taauLabel.textContent = `TAAU on${upscale}`
+        layoutSplit()
+      }
+      // TAAU's input, and the TAAU-off side, at a share of the output's resolution; native MSAA renders at the output's.
       function setSampling() {
-        scenePass.setResolutionScale(params.taau ? Math.min(1, params.renderPixelRatio / renderer.getPixelRatio()) : 1)
+        const outputRatio = renderer.getPixelRatio()
+        const inputRatio = Math.min(RENDER_PIXEL_RATIO, outputRatio)
+        scenePass.setResolutionScale(inputRatio / outputRatio)
+        plainPass.setResolutionScale(inputRatio / outputRatio)
+        const next = leftChoice ?? (inputRatio < outputRatio ? 'off' : 'msaa')
+        if (next !== left) {
+          left = next
+          buildOutputs()
+          shown = null
+          setOutput()
+        }
+        setLabels()
       }
       // The output's pixel ratio, and the scene's share of it: a move to another display changes the device's.
       function setPixelRatio() {
         renderer.setPixelRatio(Math.min(window.devicePixelRatio, MAX_PIXEL_RATIO))
         setSampling()
       }
-      setOutput()
+      setSampling()
+      setSplit(params.split)
       window.addEventListener('resize', setPixelRatio)
 
       // ---- GUI ----
 
       const gui = new GUI({ title: 'TAAU' })
       if (window.innerWidth < 600) gui.close()
-      gui.add(params, 'taau').name('TAAU').onChange(setOutput)
-      gui.add(taauNode.maxAccumulation, 'value', 1, 32, 1).name('max accumulation')
       gui.add(params, 'swing', 0, 2, 0.01).name('pendulum speed')
       gui.add(params, 'spin', 0, 1, 0.01).name('sculpture spin')
       gui.add(params, 'drift', 0, 1, 0.01).name('camera drift')
-      gui.add(params, 'renderPixelRatio', 0.5, 2, 0.5).name('TAAU pixel ratio').onChange(setSampling)
-      const look = gui.addFolder('Camera').close()
-      look.add(params, 'fov', 15, 70, 1).onChange((value) => {
-        camera.fov = value
-        camera.updateProjectionMatrix()
-      })
-      look.add(params, 'exposure', 0.2, 3, 0.01).onChange((value) => (renderer.toneMappingExposure = value))
 
       // ---- Loop ----
 
       const timer = new THREE.Timer()
+      const drawingBufferSize = new THREE.Vector2()
       timer.connect(document)
       let time = 7 // s into the wave's cycle: its phases have fanned out
       await loading.stage('Compiling shaders…') // shown before the first frame's shader build blocks the page
@@ -363,7 +512,15 @@
         controls.autoRotateSpeed = params.drift * driftDirection
         controls.update(delta)
 
-        syncUnjitteredProjection(camera) // TAAU can leave the output graph
+        syncUnjitteredProjection(camera) // TAAU leaves the output graph at the split's right edge
+        // the left side follows the camera without its jitter, and draws only its share of the width, with a margin for
+        // the stretch's filtering
+        stillCamera.copy(camera)
+        renderer.getDrawingBufferSize(drawingBufferSize)
+        const leftWidth = Math.ceil(params.split * drawingBufferSize.width) + 4
+        plainPass.setScissor(0, 0, leftWidth, drawingBufferSize.height)
+        multisampledPass.setScissor(0, 0, leftWidth, drawingBufferSize.height)
+
         pipeline.render()
         stats.update()
         renderer.resolveTimestampsAsync('render')

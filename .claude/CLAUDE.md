@@ -70,8 +70,7 @@ Advanced three.js WebGPU techniques, written in TSL and shipped as plain ES modu
   (1 px per CSS pixel, no GUI control), and TAAU upscales it to the output's
   pixel ratio, fixed at `MAX_PIXEL_RATIO` (2), not a param. Every pass that renders the scene, and every composite that reads it before TAAU, follows the
   scene's scale (`setResolutionScale(sceneScale())`); XeGTAO runs at half of it. See
-  `rendering/screen-space-reflections/index.html` (`setSampling`). The TAAU demo, whose subject is the upscaling,
-  defaults to 2 instead and shows only a 'TAAU pixel ratio' slider (0.5–2).
+  `rendering/screen-space-reflections/index.html` (`setSampling`).
 - `npm run dev` serves the repo root with `serve` on port 5174.
 - GitHub Pages hosts the site at `https://three-advanced-techniques.com/`, deployed by `.github/workflows/pages.yml` on
   every push to `main`: the website at the root, and every other file of the repo at its own path beside it, so each
