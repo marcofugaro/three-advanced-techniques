@@ -245,7 +245,8 @@ const SETTINGS = {
 // - jitter: jitters the probes per pixel and frame; off: a fixed offset per pixel, deterministic.
 // - glossy: cone LOD into the colour pyramid; off: mirror fetch, and the pyramid isn't rendered for this node.
 // - stableColor: blurred lookups read the colour steadied over frames (utils/StableColor.js), so a jittered camera's
-//   thin bright lines don't pulse in their reflections; off: this frame's colour, one pass fewer.
+//   thin bright lines don't pulse in their reflections; off: this frame's colour, one pass fewer. The pass skips itself
+//   while nothing reads it: glossy off and no composite's blur.
 const SWITCHES = ['temporalSeeding', 'neighbourSeeding', 'virtualSeeding', 'jitter', 'glossy', 'stableColor']
 const OPTIONS = [
   'label',
@@ -1025,9 +1026,10 @@ export class SSRNode extends Node {
     const trace = this.#traceMaterial.colorNode
     const radiance = this.#radianceMaterial?.fragmentNode ?? null
     const pyramid = this.glossy ? this.#pyramid : null
-    if (!this.stableColor) this.#stable.bypass()
+    const steadied = this.#steadied()
+    if (!steadied) this.#stable.bypass()
     const jobs = []
-    const stable = this.stableColor ? this.#stable.compile(renderer) : null
+    const stable = steadied ? this.#stable.compile(renderer) : null
     if (stable !== null) jobs.push(stable)
     if (trace !== this.#compiledTrace) {
       const target = this.#traceTargets[this.#parity]
@@ -1115,7 +1117,7 @@ export class SSRNode extends Node {
     // a pass drawn has its pipeline: compileAsync skips it
     this.#rendererState = RendererUtils.resetRendererState(renderer, this.#rendererState)
     if (this.#backTarget !== null) this.#renderBackFaces(renderer)
-    if (this.stableColor) {
+    if (this.#steadied()) {
       this.#stable.render(renderer, this.#historyValid && this.#stableLive, this.#jitterCurr, this.#jitterPrev)
       this.#stableLive = true
     } else {
@@ -1148,6 +1150,11 @@ export class SSRNode extends Node {
     this.#parity ^= 1
     this.#lastFrameId = frame.frameId
     this.#historyValid = true
+  }
+
+  // stableColor, while something reads the steadied colour: the glossy pyramid or a composite's blur
+  #steadied() {
+    return this.stableColor && ((this.glossy && this.#pyramid !== null) || this.#blurs.length > 0)
   }
 
   setup(builder) {

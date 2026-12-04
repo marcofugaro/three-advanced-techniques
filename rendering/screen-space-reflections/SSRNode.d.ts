@@ -130,10 +130,13 @@ export interface SSRNodeOptions {
   /**
    * Blurred reflections read the colour steadied over the last few frames instead of this frame's alone.
    * Anti-aliasing (TRAA, TAAU) shifts the camera by a fraction of a pixel every frame, so a thin, bright line such as a
-   * neon tube covers a few more or fewer pixels each time, and its blurred reflection pulses with it. The average is
-   * checked against what the pixel shows now, so nothing trails, and lights switching on or off still show at once. A
-   * mirror's sharpest detail keeps this frame's colour, which anti-aliasing smooths as it does the rest of the scene,
-   * so it stays crisp. Off: this frame's colour everywhere, one full-screen pass fewer. Default true.
+   * neon tube covers a few more or fewer pixels each time, and its blurred reflection pulses with it. Where nothing
+   * moves, the average is kept as it is, so a still view holds still: a light switching on or off still shows at once,
+   * but a smaller change in brightness eases in over about ten frames. Where something moves, the average is checked
+   * against what the pixel shows now, so nothing trails. A mirror's sharpest detail keeps this frame's colour, which
+   * anti-aliasing smooths as it does the rest of the scene, so it stays crisp. Off: this frame's colour everywhere, one
+   * full-screen pass fewer. The pass is skipped anyway while nothing reads it: `glossy` off and no composite blurring
+   * the reflections. Default true.
    */
   stableColor?: boolean
 }
@@ -329,10 +332,13 @@ export declare class SSRNode extends Node<'vec4'> {
   /**
    * Blurred reflections read the colour steadied over the last few frames instead of this frame's alone.
    * Anti-aliasing (TRAA, TAAU) shifts the camera by a fraction of a pixel every frame, so a thin, bright line such as a
-   * neon tube covers a few more or fewer pixels each time, and its blurred reflection pulses with it. The average is
-   * checked against what the pixel shows now, so nothing trails, and lights switching on or off still show at once. A
-   * mirror's sharpest detail keeps this frame's colour, which anti-aliasing smooths as it does the rest of the scene,
-   * so it stays crisp. Off: this frame's colour everywhere, one full-screen pass fewer. Default true.
+   * neon tube covers a few more or fewer pixels each time, and its blurred reflection pulses with it. Where nothing
+   * moves, the average is kept as it is, so a still view holds still: a light switching on or off still shows at once,
+   * but a smaller change in brightness eases in over about ten frames. Where something moves, the average is checked
+   * against what the pixel shows now, so nothing trails. A mirror's sharpest detail keeps this frame's colour, which
+   * anti-aliasing smooths as it does the rest of the scene, so it stays crisp. Off: this frame's colour everywhere, one
+   * full-screen pass fewer. The pass is skipped anyway while nothing reads it: `glossy` off and no composite blurring
+   * the reflections. Default true.
    */
   stableColor: boolean
 
