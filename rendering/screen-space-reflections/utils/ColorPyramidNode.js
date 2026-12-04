@@ -47,7 +47,7 @@ import {
   vec3,
   vec4,
 } from 'three/tsl'
-import { compileQuad } from './compileQuad.js'
+import { compileQuad } from '../../../utils/compileQuad.js'
 
 const OPTIONS = ['levels', 'label']
 const MAX_LEVELS = 8
@@ -237,9 +237,10 @@ export class ColorPyramidNode extends Node {
   /**
    * The colour at `uvNode`, blurred to pyramid level `lodNode` (0 = the colour itself, fractional levels blend the
    * two integer levels around them). Explicit integer levels only: 2 samples, 1 at level 0 without a blend.
+   * `levelZero`, a texture node the colour's size, stands in for the colour at level 0.
    */
-  sample(uvNode, lodNode) {
-    const colorAt = (p) => texture(this.colorNode, p, float(0)).rgb
+  sample(uvNode, lodNode, levelZero = this.colorNode) {
+    const colorAt = (p) => texture(levelZero, p, float(0)).rgb
     if (this.#levels === 0) return colorAt(uvNode)
     const [A, B] = this.#textureNodes
     const at = (node, mip) => node.sample(uvNode).level(mip).rgb

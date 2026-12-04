@@ -3,11 +3,23 @@
 //   const scenePass = pass(scene, camera, { samples: 0 })
 //   scenePass.setMRT(mrt({ output, velocity, ...ssrGBuffer() }))   // keep velocity RG16F
 //   const color = scenePass.getTextureNode()
-//   const reflections = ssr(color, scenePass, { roughnessCutoff: 0.6, thickness: 0.2 })
+//   const reflections = ssr(color, scenePass, { thickness: 0.2, blurScale: 0.8, smear: 1.5 })
 //   renderPipeline.outputNode = ssrComposite(color, reflections, scene.environment)
 //   await reflections.compileAsync(renderer) // optional: the passes' pipelines, ahead of time
 
-import { Camera, Euler, Node, PassNode, Renderer, Texture, TextureNode, UniformNode } from 'three/webgpu'
+import {
+  Box3,
+  Camera,
+  Euler,
+  Node,
+  Object3D,
+  PassNode,
+  Renderer,
+  Texture,
+  TextureNode,
+  UniformNode,
+  Vector3,
+} from 'three/webgpu'
 
 /** The MRT outputs the node reads, to spread into the scene pass's `mrt()`. */
 export type SSRGBuffer = {
@@ -36,10 +48,21 @@ export interface SSRNodeOptions {
   batch?: 1 | 2 | 4
   /** Colour pyramid levels for glossy lookups, 0–8 (0: mirror only). Default 5. */
   pyramidLevels?: number
+  /**
+   * Renders the scene's farthest back faces into a second depth buffer each frame, so a reflection that passes under or
+   * behind an object hits it instead of what stands behind it; false: it passes behind, as behind a thin object. true:
+   * every mesh; a function: the meshes it returns true for. Default false.
+   */
+  backFaces?: boolean | ((object: Object3D) => boolean)
+  /** Levels of the blur's chain, 2–8: half resolution, then 2× smaller each; 6 reach a σ of about 64 px. Default 6. */
+  blurLevels?: number
 
   /** View-space ray length, m; Infinity: to the screen's edge. Default Infinity. */
   maxDistance?: number
-  /** How far behind a surface a probe still crosses it, m, before the ray's own slope. Default 0.1. */
+  /**
+   * How far behind a surface a probe still crosses it, m, before the ray's own slope; with backFaces, also how far
+   * behind an object's farthest back face still counts as inside it. Default 0.1.
+   */
   thickness?: number
   /** px: the 1-px hit test's threshold, and the depth guard's slope allowance. Default 1. */
   hitTolerance?: number
@@ -83,15 +106,36 @@ export interface SSRNodeOptions {
   upsampleTolerance?: number
   /** At resolutionScale 0.5: facet steps that polish each pixel's reused hit, 0–3. Default 3. */
   upsamplePolishSteps?: number
+  /** The composites' blur, on every pixel rougher than a mirror: multiplies the footprint the roughness sets. Default 1. */
+  blurScale?: number
+  /** Share of the cone's variance blurred across the receiver, 0–1; the rest at the hit, up to about 2 px. Default 0.75. */
+  blurShare?: number
+  /** The footprint's aspect is `(1/N·V)^smear`, along the projected normal: 0 round, 1 the GGX lobe's, 0–4. Default 1. */
+  smear?: number
+  /** Cap on the footprint's aspect, 1–32. Default 8. */
+  smearMaxAspect?: number
+  /** Taps along the footprint's long axis per level, 1–8: they reach an aspect of 2.75 at 6. Default 6. */
+  smearTaps?: number
 
   /** Seeds from last frame's hits; off: every pixel traces cold. Default true. */
   temporalSeeding?: boolean
   /** Seeds from the 4 neighbours of the reprojected hit when its own fails. Default true. */
   neighbourSeeding?: boolean
+  /** While the view moves, seeds a pixel those miss from last frame's hits along its virtual image's path. Default true. */
+  virtualSeeding?: boolean
   /** Jitters the probes per pixel and frame; off: deterministic. Default true. */
   jitter?: boolean
   /** Glossy lookups into the colour pyramid by roughness cone; off: mirror. Default true. */
   glossy?: boolean
+  /**
+   * Blurred reflections read the colour steadied over the last few frames instead of this frame's alone.
+   * Anti-aliasing (TRAA, TAAU) shifts the camera by a fraction of a pixel every frame, so a thin, bright line such as a
+   * neon tube covers a few more or fewer pixels each time, and its blurred reflection pulses with it. The average is
+   * checked against what the pixel shows now, so nothing trails, and lights switching on or off still show at once. A
+   * mirror's sharpest detail keeps this frame's colour, which anti-aliasing smooths as it does the rest of the scene,
+   * so it stays crisp. Off: this frame's colour everywhere, one full-screen pass fewer. Default true.
+   */
+  stableColor?: boolean
 }
 
 /** The pixel's G-buffer values, when the caller has loaded them already. Default: loaded by the node. */
@@ -106,6 +150,14 @@ export interface SSREnvironmentOptions {
   environmentIntensity?: number | (() => number) | Node<'float'>
   /** Read each frame, e.g. `scene.environmentRotation`. Default null. */
   environmentRotation?: Euler | null
+  /**
+   * The room the environment was captured in, world space, read each frame: each reflection is projected on its faces
+   * from `environmentPosition` (box projection), so it sits where the room's walls are. The scene's own environment
+   * specular must be sampled the same way for `ssrComposite()` to replace it exactly. Default null: no projection.
+   */
+  environmentBox?: Box3 | null
+  /** Where the environment was captured, world space, read each frame; with `environmentBox`. Default null. */
+  environmentPosition?: Vector3 | null
 }
 
 export interface SSRCompositeOptions extends SSREnvironmentOptions {
@@ -117,8 +169,13 @@ export interface SSRCompositeOptions extends SSREnvironmentOptions {
  * `(L_ssr, c)` at the fragment's G-buffer texel: the reflected radiance and its confidence.
  *
  * Changing `normalsNode`, `linearDepthNode`, `specularNode`, `resolutionScale` or `pyramidLevels` changes what the
- * node, `resolve()`, `ssrComposite()` and `ssrEnvironmentSpecular()` compile to: rebuild the output graph after
- * changing them (`renderPipeline.needsUpdate = true`). `getTextureNode()` follows on its own.
+ * node, `resolve()`, `ssrComposite()` and `ssrEnvironmentSpecular()` compile to: rebuild the output graph after changing
+ * them (`renderPipeline.needsUpdate = true`). `getTextureNode()` follows on its own.
+ *
+ * `ssrComposite()` and `ssrReflectionDelta()` blur every reflection but a mirror's across the receiver, each by its own
+ * distance behind the mirror and as wide as the roughness's cone, smeared along the receiver's projected normal, with a
+ * chain of small passes per composite. Materials at roughness 0 (three's floor, 0.045) keep the sharp reflection; the
+ * blur fades in up to roughness 0.15, so a rough surface meets a mirror without a seam.
  */
 export declare class SSRNode extends Node<'vec4'> {
   /**
@@ -157,13 +214,27 @@ export declare class SSRNode extends Node<'vec4'> {
   batch: 1 | 2 | 4
   /** Colour pyramid levels for glossy lookups, 0–8 (0: mirror only). Rebuild the output graph. Default 5. */
   pyramidLevels: number
+  /**
+   * Renders the scene's farthest back faces into a second depth buffer each frame, so a reflection that passes under or
+   * behind an object hits it instead of what stands behind it; false: it passes behind, as behind a thin object, at no
+   * extra cost. true: every mesh, but those whose material writes no depth or sets `allowOverride: false`; a function:
+   * the meshes among them it returns true for. Keep hollow objects out: the space between objects one behind the other
+   * turns solid too. On or off rebuilds the trace (at resolutionScale 0.5, rebuild the output graph too); a new filter
+   * applies from the next frame. `compileAsync()` leaves its pass to the first frame. Default false.
+   */
+  backFaces: boolean | ((object: Object3D) => boolean)
+  /** Levels of the blur's chain, 2–8. Re-fits the chains on the next frame. Default 6. */
+  blurLevels: number
 
   // Each setting reads as its uniform and takes a number, clamped to its range.
 
   /** View-space ray length, m; Infinity: to the screen's edge. Default Infinity. */
   get maxDistance(): UniformNode<'float'>
   set maxDistance(value: number)
-  /** How far behind a surface a probe still crosses it, m, before the ray's own slope. Default 0.1. */
+  /**
+   * How far behind a surface a probe still crosses it, m, before the ray's own slope; with backFaces, also how far
+   * behind an object's farthest back face still counts as inside it. Default 0.1.
+   */
   get thickness(): UniformNode<'float'>
   set thickness(value: number)
   /** px: the 1-px hit test's threshold, and the depth guard's slope allowance. Default 1. */
@@ -229,22 +300,53 @@ export declare class SSRNode extends Node<'vec4'> {
   /** At resolutionScale 0.5: facet steps that polish each pixel's reused hit, 0–3. Default 3. */
   get upsamplePolishSteps(): UniformNode<'int'>
   set upsamplePolishSteps(value: number)
+  /** The composites' blur, on every pixel rougher than a mirror: multiplies the footprint the roughness sets. Default 1. */
+  get blurScale(): UniformNode<'float'>
+  set blurScale(value: number)
+  /** Share of the cone's variance blurred across the receiver, 0–1; the rest at the hit, up to about 2 px. Default 0.75. */
+  get blurShare(): UniformNode<'float'>
+  set blurShare(value: number)
+  /** The footprint's aspect is `(1/N·V)^smear`, along the projected normal: 0 round, 1 the GGX lobe's, 0–4. Default 1. */
+  get smear(): UniformNode<'float'>
+  set smear(value: number)
+  /** Cap on the footprint's aspect, 1–32. Default 8. */
+  get smearMaxAspect(): UniformNode<'float'>
+  set smearMaxAspect(value: number)
+  /** Taps along the footprint's long axis per level, 1–8: they reach an aspect of 2.75 at 6. Default 6. */
+  get smearTaps(): UniformNode<'int'>
+  set smearTaps(value: number)
 
   /** Seeds from last frame's hits; off: every pixel traces cold. Default true. */
   temporalSeeding: boolean
   /** Seeds from the 4 neighbours of the reprojected hit when its own fails. Default true. */
   neighbourSeeding: boolean
+  /** While the view moves, seeds a pixel those miss from last frame's hits along its virtual image's path. Default true. */
+  virtualSeeding: boolean
   /** Jitters the probes per pixel and frame; off: deterministic. Default true. */
   jitter: boolean
   /** Glossy lookups into the colour pyramid by roughness cone; off: mirror. Default true. */
   glossy: boolean
+  /**
+   * Blurred reflections read the colour steadied over the last few frames instead of this frame's alone.
+   * Anti-aliasing (TRAA, TAAU) shifts the camera by a fraction of a pixel every frame, so a thin, bright line such as a
+   * neon tube covers a few more or fewer pixels each time, and its blurred reflection pulses with it. The average is
+   * checked against what the pixel shows now, so nothing trails, and lights switching on or off still show at once. A
+   * mirror's sharpest detail keeps this frame's colour, which anti-aliasing smooths as it does the rest of the scene,
+   * so it stays crisp. Off: this frame's colour everywhere, one full-screen pass fewer. Default true.
+   */
+  stableColor: boolean
 
   /** `(L_ssr, c)` at G-buffer pixel `p`, an integer-valued vec2. */
   resolve(p: Node<'vec2'>, options?: SSRResolveOptions): Node<'vec4'>
   /** A full-resolution `(L_ssr, c)` texture to sample at any uv. */
   getTextureNode(): TextureNode
-  /** `vec4(F·L_env, 1)` at the fragment: the environment specular `ssrComposite()` replaces. */
+  /**
+   * `vec4(F·L_env, 1)` at the fragment: the environment specular `ssrComposite()` replaces. It reads the G-buffer
+   * alone: a graph that reads only it runs none of the node's passes.
+   */
   getEnvironmentSpecularNode(environment: Texture | null, options?: SSREnvironmentOptions): Node<'vec4'>
+  /** The same as `ssrReflectionDelta(this, environment, options)`. */
+  getReflectionDeltaNode(environment: Texture | null, options?: SSREnvironmentOptions): Node<'vec4'>
   /** The same as `ssrComposite(colorNode, this, environment, options)`. */
   getCompositeNode(colorNode: TextureNode, environment: Texture | null, options?: SSRCompositeOptions): Node<'vec4'>
   /** Drops the history, e.g. after a camera cut or frames that rendered the G-buffer without the node. */
@@ -261,7 +363,8 @@ export declare function ssrGBuffer(): SSRGBuffer
 export declare const ssr: (colorNode: TextureNode, gBufferPass: PassNode, options?: SSRNodeOptions) => SSRNode
 
 /**
- * The scene with its environment specular replaced by `mix(L_env, L_ssr, c)` on reflective pixels.
+ * The scene with its environment specular replaced by `mix(L_env, L_ssr, c)` on reflective pixels; every reflection
+ * but a mirror's blurred across the receiver, by its roughness.
  * @param environment The materials' environment, read at build (`scene.environment`); null: none.
  */
 export declare const ssrComposite: (
@@ -271,8 +374,21 @@ export declare const ssrComposite: (
   options?: SSRCompositeOptions,
 ) => Node<'vec4'>
 
-/** `vec4(F·L_env, 1)`: the environment specular of the stock scene, as `ssrComposite()` subtracts it. */
+/**
+ * `vec4(F·L_env, 1)`: the environment specular of the stock scene, as `ssrComposite()` subtracts it. It reads the
+ * G-buffer alone: a graph that reads only it runs none of the node's passes.
+ */
 export declare const ssrEnvironmentSpecular: (
+  ssrNode: SSRNode,
+  environment: Texture | null,
+  options?: SSREnvironmentOptions,
+) => Node<'vec4'>
+
+/**
+ * `vec4(Δ, 1)`: `Δ = c·(L_ssr − L_env)`, what `ssrComposite()` adds over F (`max(colour + F·Δ, 0)`), blurred across the
+ * receiver the same way; 0 where untraced. For composites of one's own.
+ */
+export declare const ssrReflectionDelta: (
   ssrNode: SSRNode,
   environment: Texture | null,
   options?: SSREnvironmentOptions,

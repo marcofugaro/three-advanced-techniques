@@ -10,51 +10,170 @@
         margin: 0;
         height: 100%;
         overflow: hidden;
-        background: #07080c;
+        background: #0c111a;
       }
       canvas {
         display: block;
         touch-action: none;
       }
-      #hint {
-        position: fixed;
-        left: 50%;
-        bottom: 16px;
-        max-width: calc(100vw - 32px);
-        margin: 0;
-        padding: 6px 14px;
-        border-radius: 999px;
-        background: rgba(255, 255, 255, 0.08);
-        color: #aab0bd;
-        font: 12px/1.4 system-ui, sans-serif;
-        text-align: center;
-        transform: translateX(-50%);
-        pointer-events: none;
-      }
     </style>
-    <script src="../../utils/importmap.js"></script>
+    <script type="importmap">
+      {
+        "imports": {
+          "three": "https://cdn.jsdelivr.net/npm/three@0.187.0/build/three.webgpu.js",
+          "three/webgpu": "https://cdn.jsdelivr.net/npm/three@0.187.0/build/three.webgpu.js",
+          "three/tsl": "https://cdn.jsdelivr.net/npm/three@0.187.0/build/three.tsl.js",
+          "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.187.0/examples/jsm/",
+          "lil-gui": "https://cdn.jsdelivr.net/npm/lil-gui@0.21.0/dist/lil-gui.esm.js",
+          "stats-gl": "https://cdn.jsdelivr.net/npm/stats-gl@4.2.3/dist/main.js"
+        }
+      }
+    </script>
+    <script src="../../utils/loading.js"></script>
   </head>
   <body>
-    <p id="hint">The floor mirrors what's on screen · drag to orbit</p>
+    <loading-screen style="--background: #0c111a; --color: #c8d2df"></loading-screen>
     <script type="module">
       import * as THREE from 'three/webgpu'
-      import { mrt, output, pass, rtt, velocity } from 'three/tsl'
-      import { traa } from 'three/addons/tsl/display/TRAANode.js'
+      import {
+        attribute,
+        builtinAOContext,
+        cameraPosition,
+        cameraViewMatrix,
+        context,
+        exp,
+        float,
+        Fn,
+        frameId,
+        fwidth,
+        hash,
+        lights,
+        luminance,
+        materialEnvIntensity,
+        mix,
+        mrt,
+        mx_fractal_noise_float_2d,
+        normalMap,
+        normalView,
+        normalViewGeometry,
+        normalWorld,
+        normalWorldGeometry,
+        output,
+        packNormalToRGB,
+        pass,
+        positionViewDirection,
+        positionWorld,
+        renderOutput,
+        rotate,
+        roughness,
+        rtt,
+        sample,
+        screenCoordinate,
+        screenUV,
+        sin,
+        smoothstep,
+        step,
+        texture,
+        uint,
+        uniform,
+        unpackRGBToNormal,
+        uv,
+        uvec2,
+        vec2,
+        vec3,
+        vec4,
+        velocity,
+      } from 'three/tsl'
       import { OrbitControls } from 'three/addons/controls/OrbitControls.js'
+      import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js'
+      import { MeshoptDecoder } from 'three/addons/libs/meshopt_decoder.module.js'
+      import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js'
       import GUI from 'lil-gui'
       import Stats from 'stats-gl'
-      import { ssr, ssrComposite, ssrGBuffer } from './SSRNode.js'
+      import { bloom } from '../bloom/BloomNode.js'
+      import { taau } from '../taau/TAAUNode.js'
+      import { xeGTAO } from '../ambient-occlusion/XeGTAONode.js'
+      import { IrradianceProbeColumn } from '../environment-lighting/IrradianceProbeColumn.js'
+      import { ssr, ssrEnvironmentSpecular, ssrGBuffer, ssrReflectionDelta } from './SSRNode.js'
 
-      // ---- The stage the rendering examples share: a dark studio, a glossy floor, neon in three colours ----
+      // ---- A street at blue hour after the rain: a Ferrari 250 Testa Rossa at the curb, the town in the puddles ----
 
-      const NEON = ['#ff2e7e', '#25d9ff', '#ffaa2b'].map((hex) => new THREE.Color(hex))
-      const DARK = '#07080c'
+      const params = {
+        reflections: true,
+        exposure: 1,
+        paintRoughness: 0.045, // three's floor
+        sky: 1,
+        clouds: 0.5,
+        fog: 0.018,
+        lamps: 150, // candela: the key, and the lanterns' and their pools' scale
+        windows: 1,
+        neon: 1,
+        environment: 1,
+        wetness: 1,
+        waterLevel: 0.34,
+        wetRoughness: 0.18,
+        puddleRoughness: 0.045, // three's floor
+        fov: 42, // degrees, vertical as three's camera.fov
+        bloomStrength: 0.25,
+        bloomThreshold: 1,
+        grade: 1,
+        saturation: 1,
+        vignette: 0.7,
+        grain: 0.025,
+        backFaces: true, // SSR's back-face pass: the car occludes its reflections' background
+        aoRadius: 0.5, // m
+        aoIntensity: 1,
+        // The scene's pixels per CSS pixel, which TAAU upscales to the output's
+        renderPixelRatio: 1,
+      }
+      const MAX_PIXEL_RATIO = 2 // the output's pixels per CSS pixel at most
 
-      const renderer = new THREE.WebGPURenderer({ antialias: true })
-      renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2))
+      // The street runs along x, the car parked at the origin with its nose to +x, at the far curb; the camera stands
+      // in the near lane, looking down the street to the end building at x −46. In metres, y up.
+      const STREET_X = [-46, 40] // the end buildings' facades
+      const FAR_FACADE_Z = -4.36
+      const FAR_CURB = [-1.25, -1.1]
+      const NEAR_CURB = [6.9, 7.05]
+      const NEAR_FACADE_Z = 9.84
+      const SIDEWALK_HEIGHT = 0.14
+      const LANTERN_Y = 3.65
+      const FAR_LAMPS_Z = -1.55
+      const FAR_LAMPS_X = [7.5, -16, -30, -44]
+      const NEAR_LAMPS_Z = 7.35
+      const NEAR_LAMPS_X = [26, 12, -2, -24, -38]
+      // The lantern centres, the far side's first: [0] is the key light's
+      const LANTERNS = [
+        ...FAR_LAMPS_X.map((x) => new THREE.Vector3(x, LANTERN_Y, FAR_LAMPS_Z)),
+        ...NEAR_LAMPS_X.map((x) => new THREE.Vector3(x, LANTERN_Y, NEAR_LAMPS_Z)),
+      ]
+      const CAFE_POOL = { position: new THREE.Vector3(-3, 3.25, -3.7), candela: 40, kelvin: 2700 } // the café's light on the street
+      const SODIUM = new THREE.Color('#ff932c') // the street lamps' 2200 K
+      const LAMP_CANDELA = 150 // the lamps' default: lampLevel is params.lamps over it
+      const LANTERN_SHARE = 0.6 // the other lanterns' candela, as a share of the key's: the pool by the car leads
+
+      const luminanceOf = ({ r, g, b }) => 0.2126 * r + 0.7152 * g + 0.0722 * b
+      // A colour temperature as linear RGB at luminance 1 (Tanner Helland's fit to the Planckian locus)
+      const kelvin = (temperature) => {
+        const t = temperature / 100
+        const r = t <= 66 ? 255 : 329.698727446 * (t - 60) ** -0.1332047592
+        const g = t <= 66 ? 99.4708025861 * Math.log(t) - 161.1195681661 : 288.1221695283 * (t - 60) ** -0.0755148492
+        const b = t >= 66 ? 255 : t <= 19 ? 0 : 138.5177312231 * Math.log(t - 10) - 305.0447927307
+        const color = new THREE.Color().setRGB(...[r, g, b].map((c) => THREE.MathUtils.clamp(c, 0, 255) / 255), THREE.SRGBColorSpace)
+        return color.multiplyScalar(1 / luminanceOf(color))
+      }
+
+      const loading = document.querySelector('loading-screen')
+      const WIDE_ASPECT = 1.3 // from here up the wide framing holds
+      const TALL_ASPECT = 0.8 // from here down the tall framing holds
+
+      // No canvas MSAA: TAAU antialiases the scene pass
+      const renderer = new THREE.WebGPURenderer({ antialias: false })
+      renderer.setPixelRatio(Math.min(window.devicePixelRatio, MAX_PIXEL_RATIO))
       renderer.setSize(window.innerWidth, window.innerHeight)
-      renderer.toneMapping = THREE.AgXToneMapping
+      renderer.toneMapping = THREE.NeutralToneMapping // keeps the night's blacks and the paint's red
+      renderer.toneMappingExposure = params.exposure
       renderer.shadowMap.enabled = true
+      renderer.shadowMap.type = THREE.PCFShadowMap
       document.body.appendChild(renderer.domElement)
       await renderer.init()
 
@@ -63,151 +182,1690 @@
       stats.init(renderer)
 
       const scene = new THREE.Scene()
-      scene.background = new THREE.Color(DARK)
-      scene.fog = new THREE.Fog(DARK, 10, 24)
 
-      // The environment: a dark room under a neon tube in each colour, which the glossy surfaces reflect.
-      const studio = new THREE.Scene()
-      studio.add(
-        new THREE.Mesh(
-          new THREE.BoxGeometry(16, 8, 16),
-          new THREE.MeshBasicMaterial({ color: '#101218', side: THREE.BackSide }),
-        ),
-      )
-      for (const [i, color] of NEON.entries()) {
-        const tube = new THREE.Mesh(
-          new THREE.BoxGeometry(6, 0.25, 0.25),
-          new THREE.MeshBasicMaterial({ color: color.clone().multiplyScalar(5) }),
-        )
-        tube.position.set(0, 3.5, (i - 1) * 2.5)
-        studio.add(tube)
+      // Everything loads at once, behind the loading screen: the car and the street's textures.
+      const gltfLoader = new GLTFLoader().setMeshoptDecoder(MeshoptDecoder)
+      const textureLoader = new THREE.TextureLoader()
+      const surface = async (name, maps) => {
+        const textures = await Promise.all(maps.map((map) => textureLoader.loadAsync(`./textures/${name}/${map}.webp`)))
+        for (const map of textures) {
+          map.wrapS = map.wrapT = THREE.RepeatWrapping
+          map.anisotropy = 8
+        }
+        const set = Object.fromEntries(maps.map((map, i) => [map, textures[i]]))
+        set.color.colorSpace = THREE.SRGBColorSpace
+        return set
       }
-      const pmrem = new THREE.PMREMGenerator(renderer)
-      scene.environment = pmrem.fromScene(studio, 0.04).texture
-      pmrem.dispose()
+      const [carGltf, asphalt, sidewalk, brick, plaster, cement, planks] = await Promise.all([
+        loading.track((onProgress) => gltfLoader.loadAsync('./models/ferrari-250-testa-rossa.glb', onProgress)),
+        loading.track(() => surface('asphalt_04', ['color', 'normal', 'arh'])),
+        loading.track(() => surface('large_square_pattern_01', ['color', 'normal', 'arh'])),
+        loading.track(() => surface('brick_wall_001', ['color', 'normal', 'arm'])),
+        loading.track(() => surface('plaster_grey_04', ['color', 'normal', 'arm'])),
+        loading.track(() => surface('scuffed_cement', ['color', 'normal', 'arm'])),
+        loading.track(() => surface('black_painted_planks', ['color', 'normal', 'arm'])),
+      ])
 
-      const key = new THREE.DirectionalLight('#ffffff', 1.2)
-      key.position.set(3, 8, 4)
+      // ---- Blue hour: a sky with the afterglow down the street, haze, and one shadowed light, the lamp by the car ----
+
+      // From the horizon to 15° up, then to the zenith; the afterglow toward −x, low; static clouds, thinning to the
+      // horizon, where their noise would alias. Below the horizon, a dark ground the street's buildings hide.
+      const clouds = uniform(params.clouds)
+      const skyLight = uniform(params.sky)
+      const HORIZON = vec3(0.2, 0.22, 0.32)
+      scene.backgroundNode = Fn(() => {
+        const direction = normalWorldGeometry.normalize()
+        const y = direction.y.max(0)
+        const gradient = mix(mix(HORIZON, vec3(0.05, 0.12, 0.36), smoothstep(0, 0.26, y)), vec3(0.01, 0.028, 0.11), smoothstep(0.26, 1, y).pow(0.6))
+        const afterglow = direction.x.negate().max(0).pow(4).mul(smoothstep(0, 0.25, y).oneMinus())
+        const clear = gradient.add(vec3(0.42, 0.17, 0.03).mul(afterglow))
+        const noise = mx_fractal_noise_float_2d(direction.xz.div(y.max(0.06)).mul(0.3), 4)
+        const cover = smoothstep(0.05, 0.45, noise).mul(clouds).mul(smoothstep(0.02, 0.2, y))
+        const sky = mix(clear, mix(clear.mul(0.6), vec3(0.26, 0.13, 0.1), afterglow.mul(0.7)), cover)
+        return mix(HORIZON.mul(0.25), sky, smoothstep(-0.02, 0, direction.y))
+      })()
+      const FOG = new THREE.Color(0.07, 0.11, 0.21)
+      scene.fog = new THREE.FogExp2(FOG, params.fog)
+      const setSky = (value) => {
+        scene.backgroundIntensity = value
+        scene.fog.color.copy(FOG).multiplyScalar(value)
+        skyLight.value = value
+      }
+      setSky(params.sky)
+
+      // The lamp off the right of the frame, the only stock light: it rims the car's hood, nose and roof, lights the
+      // café's facade, and throws the car's shadow toward the camera. Its shadow map renders only when relight() flags
+      // it: nothing moves.
+      const key = new THREE.SpotLight(SODIUM, params.lamps, 0, THREE.MathUtils.degToRad(45), 0.8, 2)
+      key.name = 'key'
+      key.position.copy(LANTERNS[0])
+      key.target.position.set(1, 0, 0)
       key.castShadow = true
       key.shadow.mapSize.setScalar(2048)
-      key.shadow.camera.left = key.shadow.camera.bottom = -4
-      key.shadow.camera.right = key.shadow.camera.top = 4
       key.shadow.camera.near = 1
       key.shadow.camera.far = 20
-      key.shadow.bias = -0.0002 // a share of near to far: about 4 mm
-      scene.add(key)
+      key.shadow.bias = -0.0002
+      key.shadow.normalBias = 0.03
+      key.shadow.radius = 3
+      key.shadow.autoUpdate = false
+      scene.add(key, key.target)
 
-      const floor = new THREE.Mesh(
-        new THREE.CircleGeometry(24, 96).rotateX(-Math.PI / 2),
-        new THREE.MeshStandardNodeMaterial({ color: '#1a1d24', roughness: 0.3 }),
-      )
-      floor.receiveShadow = true
-      const plinth = new THREE.Mesh(
-        new THREE.CylinderGeometry(1.5, 1.55, 0.16, 96).translate(0, 0.08, 0),
-        new THREE.MeshStandardNodeMaterial({ color: '#1d2028', roughness: 0.45 }),
-      )
-      plinth.castShadow = plinth.receiveShadow = true
-      scene.add(floor, plinth)
+      // The near lantern past the car's tail lights its flank and glints on its front wing, at the pools' share of the
+      // key. The car's alone: the street takes the lanterns' light as emissive pools.
+      const carFill = new THREE.PointLight(SODIUM, params.lamps * LANTERN_SHARE, 0, 2)
+      carFill.position.copy(LANTERNS[FAR_LAMPS_X.length + 2])
+      carFill.updateMatrixWorld()
+      const carLights = lights([key, carFill])
 
-      // Unlit and brighter than white: what the effects light up.
-      const neon = (color, intensity = 4) => new THREE.MeshBasicNodeMaterial({ color: color.clone().multiplyScalar(intensity) })
+      // ---- The car: its own materials, glass that SSR reflects in ----
 
-      const camera = new THREE.PerspectiveCamera(40, window.innerWidth / window.innerHeight, 0.1, 60)
-      camera.position.set(0, 2.1, 6)
-      const controls = new OrbitControls(camera, renderer.domElement)
-      controls.target.set(0, 1.1, 0)
-      controls.enableDamping = true
-      controls.minDistance = 3
-      controls.maxDistance = 14
-      controls.maxPolarAngle = THREE.MathUtils.degToRad(85)
-      controls.update()
+      const car = carGltf.scene
+      car.rotation.y = Math.PI / 2 // nose toward +x
+      scene.add(car)
+      // A reflection over what's behind, which shows through by the Fresnel's complement: blended (1, 1 − α) on a
+      // black base, so the opacity doesn't dim the reflection. It writes depth, so the G-buffer holds the glass and
+      // SSR replaces its environment reflection.
+      const carGlass = new THREE.MeshStandardNodeMaterial({
+        name: 'glass',
+        color: '#000000',
+        roughness: 0.02,
+        transparent: true,
+        blending: THREE.CustomBlending,
+        blendSrc: THREE.OneFactor,
+        blendDst: THREE.OneMinusSrcAlphaFactor,
+      })
+      carGlass.opacityNode = normalView.dot(positionViewDirection).abs().oneMinus().pow(5).mul(0.96).add(0.04).max(0.08)
+      carGlass.lightsNode = carLights
 
-      window.addEventListener('resize', () => {
-        camera.aspect = window.innerWidth / window.innerHeight
-        camera.updateProjectionMatrix()
-        renderer.setSize(window.innerWidth, window.innerHeight)
+      let carPaint
+      const carMaterials = []
+      const carMeshes = new Set() // what SSR's back-face pass counts as solid
+      const bakedShadows = []
+      car.traverse((object) => {
+        if (!object.isMesh) return
+        // the model's baked contact-shadow quad, dropped: the ambient occlusion darkens the road under the car
+        if (object.name === 'contact-shadow') {
+          bakedShadows.push(object)
+          return
+        }
+        carMeshes.add(object)
+        object.castShadow = object.receiveShadow = true
+        if (object.material.name === 'glass') {
+          object.material = carGlass
+          object.castShadow = false
+          object.renderOrder = 1 // after the headlight lenses under it, whose G-buffer it then replaces
+          return
+        }
+        // The node version of the loaded material, as the renderer would make it.
+        const material = renderer.library.fromMaterial(object.material)
+        material.lightsNode = carLights
+        object.material = material
+        carMaterials.push(material)
+        if (material.name === 'paint') carPaint = material
+      })
+      for (const object of bakedShadows) object.removeFromParent()
+      carPaint.roughness = params.paintRoughness
+      carPaint.color.multiplyScalar(0.65) // a deep red, under which the reflections read
+
+      await loading.stage('Building the street…')
+      // What the GUI sets on the street's and the buildings' materials
+      const wetness = uniform(params.wetness)
+      const waterLevel = uniform(params.waterLevel)
+      const wetRoughness = uniform(params.wetRoughness)
+      const puddleRoughness = uniform(params.puddleRoughness)
+      const lampLevel = uniform(params.lamps / LAMP_CANDELA)
+      const windows = uniform(params.windows)
+      const neon = uniform(params.neon)
+
+      // ---- The wet street: damp on its high spots, a film of water elsewhere, flooded in its low spots and basins ----
+
+      // Puddle basins, ellipses (x, z, rx, rz, rotation) where each reflects a feature from the default view
+      const BASINS = [
+        [2.6, 1.75, 2.2, 0.75, 0], // the car's flank and nose
+        [2.5, 2.7, 1.3, 0.6, 0.1], // the sky slot and lantern −16
+        [-1.8, 2.95, 1.9, 0.95, -0.05], // HOTEL and lanterns −44 and −38
+        [-9.5, 3.0, 2.6, 1.0, 0], // the end building's lobby
+        [-21, 5.4, 3.0, 1.0, 0.05], // breaks up the far road
+        [4.6, 3.9, 0.9, 0.6, 0.3], // the café fascia, in portrait
+      ]
+
+      // UVs in metres on the plane each face is closest to, as the materials sample them, so the tangent frame three derives
+      // from them matches the normal maps.
+      const planarUVs = (geometry) => {
+        const { position, normal } = geometry.attributes
+        const uvs = new Float32Array(position.count * 2)
+        for (let i = 0; i < position.count; i++) {
+          const [nx, ny, nz] = [normal.getX(i), normal.getY(i), normal.getZ(i)].map(Math.abs)
+          const [x, y, z] = [position.getX(i), position.getY(i), position.getZ(i)]
+          const [u, v] = ny > Math.max(nx, nz) ? [x, z] : nx > nz ? [z, y] : [x, y]
+          uvs[2 * i] = u
+          uvs[2 * i + 1] = v
+        }
+        geometry.setAttribute('uv', new THREE.BufferAttribute(uvs, 2))
+        return geometry
+      }
+      const boxGeometry = ([x0, x1], [y0, y1], [z0, z1]) => planarUVs(new THREE.BoxGeometry(x1 - x0, y1 - y0, z1 - z0).translate((x0 + x1) / 2, (y0 + y1) / 2, (z0 + z1) / 2))
+
+      // Lux from the lanterns but the key and from the café, unshadowed, on a surface facing `normal` (null: up). A wall
+      // gets none from a lantern more than about 40° below it: the lantern's cap shades what's above it.
+      const lampPools = (lampLevel, windows) => {
+        const lux = (position, normal) => {
+          const toLamp = vec3(position.x, position.y, position.z).sub(positionWorld)
+          const d2 = toLamp.dot(toLamp)
+          if (!normal) return toLamp.y.div(d2.mul(d2.sqrt()))
+          const capped = smoothstep(0.8, -0.2, toLamp.y.negate().div(toLamp.xz.length().max(0.3)))
+          return toLamp.dot(normal).max(0).mul(capped).div(d2.mul(d2.sqrt()))
+        }
+        const lanterns = LANTERNS.slice(1)
+        const lantern = vec3(...SODIUM.toArray()).mul(lampLevel.mul(LAMP_CANDELA * LANTERN_SHARE))
+        const cafe = vec3(...kelvin(CAFE_POOL.kelvin).toArray()).mul(windows.mul(CAFE_POOL.candela))
+        return (normal = null) =>
+          lantern.mul(lanterns.map((position) => lux(position, normal)).reduce((a, b) => a.add(b))).add(cafe.mul(lux(CAFE_POOL.position, normal)))
+      }
+      const pools = lampPools(lampLevel, windows)
+
+      // The street's and the buildings' ambient: the blue-hour sky in place of the capture's diffuse, which holds only at
+      // the probe, where the café's glass fills half its view. Less of it at street level, where the facades hide the
+      // sky. The capture still gives them their specular.
+      const SKY_FILL = vec3(0.26, 0.56, 1) // irradiance on an open face looking up, at sky 1
+      const streetAmbient = context({
+        getGI: (inputNode, builder) => {
+          if (builder.material.isMeshStandardNodeMaterial !== true) return inputNode
+          // Built inside the lighting context, the only place iblIrradiance exists; three lights the diffuse with it and
+          // the GI alike, so fill − iblIrradiance swaps one for the other.
+          const replacement = Fn((builder) => {
+            const facing = mix(0.2, 1, normalWorld.y.mul(0.5).add(0.5))
+            const open = mix(0.35, 1, smoothstep(0, 14, positionWorld.y))
+            const fill = SKY_FILL.mul(facing).mul(open).mul(skyLight).mul(materialEnvIntensity)
+            const pmrem = builder.context.iblIrradiance
+            return pmrem === undefined ? fill : fill.sub(pmrem)
+          })()
+          return inputNode === null || inputNode === undefined ? replacement : replacement.add(inputNode)
+        },
       })
 
-      // ---- Screen-space reflections: a colonnade of neon and lacquered shapes, mirrored in the floor ----
+      // Antialiased coverage of a band at signed distance `distance` (negative inside), `width` the distance a pixel spans
+      const coverage = (distance, width) => distance.div(width.max(1e-5)).negate().add(0.5).clamp()
 
-      // Behind the plinth, tall neon tubes whose reflections stretch across the floor.
-      const tube = new THREE.CylinderGeometry(0.05, 0.05, 2.6, 16).translate(0, 1.3, 0)
-      for (let i = 0; i < 7; i++) {
-        const angle = Math.PI + (i - 3) * 0.42
-        const pillar = new THREE.Mesh(tube, neon(NEON[i % 3]))
-        pillar.position.set(Math.sin(angle) * 3.4, 0, Math.cos(angle) * 3.4)
-        scene.add(pillar)
+      // The road between the curbs, both sidewalks and their curbs. The road stays dry under the car; the lanterns and
+      // the café light it as emissive pools.
+      function createStreet({ asphalt, sidewalk, cement, wetness, waterLevel, wetRoughness, puddleRoughness }) {
+        const group = new THREE.Group()
+        group.name = 'street'
+
+        // The road: asphalt_04's height (with a larger, turned copy of it, which breaks up the repeat) sets where water
+        // stands, raised in the basins and the gutters and lowered under the car.
+        const xz = positionWorld.xz
+        const { x, z } = positionWorld
+        const roadUV = xz.div(4.04)
+        const arh = texture(asphalt.arh, roadUV)
+        const macro = texture(asphalt.arh, rotate(xz, 0.6).div(11.3)).b
+        const height = arh.b.mul(0.55).add(macro.mul(0.45))
+        const basin = ([bx, bz, rx, rz, angle]) => {
+          const offset = xz.sub(vec2(bx, bz))
+          const radius = (angle ? rotate(offset, -angle) : offset).div(vec2(rx, rz)).length()
+          return smoothstep(0.7, 1.15, radius.add(arh.b.sub(0.4).mul(0.5))).oneMinus()
+        }
+        const basins = BASINS.map(basin).reduce((a, b) => a.max(b))
+        const gutter = smoothstep(0.15, 0.55, z.sub(FAR_CURB[1]).min(float(NEAR_CURB[0]).sub(z))).oneMinus()
+        const carFootprint = x.abs().sub(1.95).max(z.abs().sub(0.7)) // the distance outside the car's 3.9 × 1.4 m box
+        const shelter = smoothstep(-0.15, 0.15, carFootprint).oneMinus() // under the car
+        // The car shades the lamp pools under it: being emissive, they get neither its shadow nor the AO.
+        const underCar = smoothstep(-0.25, 0.35, carFootprint).mul(0.85).add(0.15)
+        const water = waterLevel.sub(height).add(basins.mul(0.25)).add(gutter.mul(0.18)).sub(shelter.mul(0.5))
+        const puddle = smoothstep(0, 0.05, water) // a soft edge, wider than the reflection blur's 2×2 quads
+        const film = smoothstep(-0.22, -0.02, water).mul(wetness)
+        const damp = wetness.mul(shelter.mul(-0.8).add(1))
+
+        // Markings, worn out of the cracks: the parking bay's solid line and the dashed centre line, 3 m on, 5 m off
+        const bayLine = coverage(z.sub(1.15).abs().sub(0.05), fwidth(z))
+        const dashes = coverage(x.div(8).fract().sub(0.5).abs().mul(8).sub(1.5), fwidth(x))
+        const centreLine = coverage(z.sub(4.03).abs().sub(0.06), fwidth(z)).mul(dashes)
+        const marking = bayLine.max(centreLine).mul(smoothstep(0.9, 0.95, arh.r)) // asphalt_04's AO spans 0.89–0.98
+
+        // The states blend in order, dry → damp → wet film → puddle; markings darken less and stay smoother than
+        // asphalt. Water darkens asphalt to near black, and standing water passes a third of its diffuse at these
+        // grazing angles: the reflections carry the road.
+        const asphaltColor = texture(asphalt.color, roadUV).rgb.mul(0.5).mul(mix(1, 0.62, damp)).mul(mix(1, 0.6, film))
+        const markingColor = vec3(0.55).mul(mix(1, 0.7, film))
+        const roadColor = mix(asphaltColor, markingColor, marking).mul(mix(1, 0.35, puddle))
+        const asphaltRoughness = mix(mix(arh.g, 0.48, damp), wetRoughness.add(arh.g.sub(0.93).mul(0.5)), film)
+        const markingRoughness = mix(mix(0.5, 0.35, damp), 0.12, film)
+        const roadNormalScale = mix(1, 0.6, damp).mul(mix(1, 0.35, film)).mul(puddle.oneMinus()) // 0: the water's flat normal
+        const roadGeometry = new THREE.PlaneGeometry(STREET_X[1] - STREET_X[0], NEAR_CURB[0] - FAR_CURB[1])
+          .rotateX(-Math.PI / 2)
+          .translate((STREET_X[0] + STREET_X[1]) / 2, 0, (FAR_CURB[1] + NEAR_CURB[0]) / 2)
+        const road = new THREE.Mesh(
+          planarUVs(roadGeometry),
+          new THREE.MeshStandardNodeMaterial({
+            name: 'road',
+            colorNode: roadColor,
+            roughnessNode: mix(mix(asphaltRoughness, markingRoughness, marking), puddleRoughness, puddle),
+            normalNode: normalMap(texture(asphalt.normal, roadUV), vec2(roadNormalScale)),
+            aoNode: mix(arh.r, 1, puddle),
+            emissiveNode: roadColor.mul(pools()).mul(underCar).div(Math.PI),
+          }),
+        )
+        road.name = 'road'
+        road.receiveShadow = true
+
+        // The sidewalks: slabs damp, water in the joints, which SSR traces
+        const walkUV = xz.div(3)
+        const walk = texture(sidewalk.arh, walkUV)
+        const joints = smoothstep(0.18, 0.24, walk.b).oneMinus()
+        const walkColor = texture(sidewalk.color, walkUV).rgb.mul(0.85).mul(mix(1, 0.65, wetness))
+        const sidewalks = new THREE.Mesh(
+          mergeGeometries([
+            boxGeometry(STREET_X, [0, SIDEWALK_HEIGHT], [FAR_FACADE_Z, FAR_CURB[0]]),
+            boxGeometry(STREET_X, [0, SIDEWALK_HEIGHT], [NEAR_CURB[1], NEAR_FACADE_Z]),
+          ]),
+          new THREE.MeshStandardNodeMaterial({
+            name: 'sidewalk',
+            colorNode: walkColor,
+            roughnessNode: mix(mix(walk.g, 0.48, wetness), 0.05, joints),
+            normalNode: normalMap(texture(sidewalk.normal, walkUV), vec2(mix(1, 0.6, wetness).mul(joints.oneMinus()))),
+            aoNode: mix(walk.r, 1, joints),
+            emissiveNode: walkColor.mul(pools()).div(Math.PI),
+          }),
+        )
+        sidewalks.name = 'sidewalks'
+        sidewalks.castShadow = sidewalks.receiveShadow = true
+
+        // The curbs: damp cement, lit by the pools on their tops and faces
+        const curbUV = uv().div(1.5)
+        const curbArm = texture(cement.arm, curbUV)
+        const curbColor = texture(cement.color, curbUV).rgb.mul(mix(1, 0.7, wetness))
+        const curbs = new THREE.Mesh(
+          mergeGeometries([boxGeometry(STREET_X, [0, SIDEWALK_HEIGHT], FAR_CURB), boxGeometry(STREET_X, [0, SIDEWALK_HEIGHT], NEAR_CURB)]),
+          new THREE.MeshStandardNodeMaterial({
+            name: 'curb',
+            colorNode: curbColor,
+            roughnessNode: mix(curbArm.g, 0.5, wetness),
+            normalNode: normalMap(texture(cement.normal, curbUV), vec2(mix(1, 0.6, wetness))),
+            aoNode: curbArm.r,
+            emissiveNode: curbColor.mul(pools(normalWorldGeometry)).div(Math.PI),
+          }),
+        )
+        curbs.name = 'curbs'
+        curbs.castShadow = curbs.receiveShadow = true
+
+        group.add(road, sidewalks, curbs)
+        return group
       }
+      const street = createStreet({ asphalt, sidewalk, cement, wetness, waterLevel, wetRoughness, puddleRoughness })
+      scene.add(street)
 
-      // On the plinth, lacquer: a dielectric that reflects by its Fresnel alone.
-      const lacquer = (color) => new THREE.MeshStandardNodeMaterial({ color, roughness: 0.08 })
-      const shapes = new THREE.Group()
-      const geometries = [
-        new THREE.SphereGeometry(0.36, 64, 32).translate(0, 0.36, 0),
-        new THREE.TorusKnotGeometry(0.26, 0.09, 160, 24).translate(0, 0.62, 0),
-        new THREE.BoxGeometry(0.5, 0.5, 0.5).translate(0, 0.25, 0),
+      // ---- The buildings and lamps, procedural ----
+
+      // Every facade comes from one grammar, built in its own frame (u along it, v up, w toward the street) and merged
+      // into one mesh per material. Window glass is opaque; its emissive is an interior-mapped room. The signs read one
+      // canvas atlas.
+
+      // The facade grammar, in metres
+      const WALL = 0.5 // thickness: the openings' reveals come free
+      const FOOT = -0.05 // ground-floor boxes reach just below the road
+      const PILASTER = 0.45
+      const RISER = 0.55
+      const SILL = 0.85 // above the floor
+      const WINDOW_HEIGHT = 1.9
+      const CORNICE = [
+        [0.12, 0.12],
+        [0.18, 0.3],
+        [0.12, 0.45],
+      ] // (height, projection), bottom up
+      const PARAPET = 0.9
+      const COPING = 0.08
+      const PARTY_WALL_DEPTH = 12
+      // The paint batch's w: plain, painted louvres, galvanised shutter
+      const LOUVRED = 0.5
+      const GALVANISED = 1
+      const ROOM_KINDS = { room: 0, cafe: 1, shop: 2, lobby: 3 } // the window material's kind
+
+      // Skins. Brick: the texture × rgb, or (a = 1) paint over the bricks' relief. Stucco: rgb × the plaster's luminance.
+      const RED_BRICK = [1, 0.96, 0.94, 0]
+      const DARK_BRICK = [0.5, 0.44, 0.42, 0]
+      const BRICK = [0.82, 0.76, 0.72, 0]
+      const CREAM_PAINTED = [0.6, 0.52, 0.38, 1]
+      const GREY_PAINTED = [0.33, 0.34, 0.35, 1]
+      const GREY_STUCCO = [0.6, 0.6, 0.58]
+      const OCHRE = [0.88, 0.58, 0.27]
+      const CREAM = [0.86, 0.78, 0.6]
+      const WARM_PLASTER = [0.84, 0.6, 0.43]
+      const PALE_PLASTER = [0.7, 0.68, 0.62]
+      // Paint for fascias, risers, doors and shutters
+      const BLACK = [0.025, 0.025, 0.025]
+      const OXBLOOD = [0.18, 0.03, 0.03]
+      const BOTTLE_GREEN = [0.03, 0.1, 0.06]
+      // Window frames: white on stucco, dark green on brick, black in shopfronts
+      const WHITE_FRAME = [0.62, 0.6, 0.56]
+      const GREEN_FRAME = [0.025, 0.06, 0.04]
+      const SHOP_FRAME = [0.02, 0.02, 0.02]
+      // Room walls behind the glass
+      const ROOM_WALLS = [
+        [0.82, 0.8, 0.74],
+        [0.84, 0.8, 0.68],
+        [0.66, 0.74, 0.66],
+        [0.62, 0.68, 0.76],
+        [0.8, 0.68, 0.64],
+        [0.78, 0.78, 0.76],
       ]
-      for (const [i, geometry] of geometries.entries()) {
-        const shape = new THREE.Mesh(geometry, lacquer(NEON[i]))
-        const angle = (i / 3) * Math.PI * 2
-        shape.position.set(Math.sin(angle) * 0.75, 0.16, Math.cos(angle) * 0.75)
-        shape.castShadow = shape.receiveShadow = true
-        shapes.add(shape)
-      }
-      scene.add(shapes)
 
+      // Furniture: a card facing the glass, as (distance behind it in m, left and right as shares of the room's width,
+      // height). A unit takes one for all its panes, or one per pane.
+      const COUNTER = [3, 0.12, 0.88, 1.05]
+      const SHELVES = [2.2, 0.08, 0.92, 1.7]
+      const DESK = [3.2, 0.3, 0.7, 1.1]
+      const PRODUCE = [1.3, 0.1, 0.9, 0.95] // crates at a shop's window
+
+      // The hero's rooms by floor (1 to 4) and bay (1 to 5): [kelvin, level, blind] or null when dark.
+      const HERO_ROOMS = [
+        [null, [2700, 1], [2700, 0.9, 0.4], null, [3200, 0.8]],
+        [[2700, 1.2], null, null, [4000, 0.7], null],
+        [null, [7000, 0.5], null, null, [2700, 1]],
+        [null, null, [2700, 0.9], null, null],
+      ]
+
+      // Each building: its side, its span in x (the end buildings span the street), skin, ground-floor height, storeys,
+      // and its ground floor as units of bays (or metres) left to right as seen from the street. Shops' light is
+      // [kelvin, level].
+      const BUILDINGS = [
+        // The far side, facing +z
+        {
+          name: 'F2b', side: 'far', span: [22, 40], skin: 'stucco', tint: GREY_STUCCO, ground: 4.1, storey: 3, storeys: 4, seed: 21,
+          units: [{ kind: 'shutter' }, { kind: 'shutter' }, { kind: 'door' }, { kind: 'shutter' }, { kind: 'shutter' }, { kind: 'shutter' }],
+        },
+        {
+          name: 'F2a', side: 'far', span: [7.5, 22], skin: 'brick', tint: DARK_BRICK, ground: 4, storey: 3, storeys: 3, seed: 22, fascia: OXBLOOD,
+          units: [{ kind: 'shutter' }, { kind: 'door' }, { kind: 'shutter' }, { kind: 'garage', bays: 2 }],
+        },
+        {
+          name: 'hero', side: 'far', span: [-7.5, 7.5], skin: 'brick', tint: RED_BRICK, ground: 4.2, storey: 3.2, storeys: 4, seed: 23,
+          bays: [3, 3, 3, 3, 3], ratio: 0.42, cornice: 1, rooms: HERO_ROOMS, fascia: BLACK, door: BOTTLE_GREEN,
+          units: [
+            { kind: 'cafe', bays: 3, light: [2700, 1.8], wall: [0.76, 0.56, 0.4], furniture: COUNTER, sign: 'CAFFÈ' },
+            { kind: 'door', light: [3000, 0.6] },
+            { kind: 'shutter' },
+          ],
+        },
+        {
+          name: 'F3', side: 'far', span: [-19.5, -7.5], skin: 'stucco', tint: OCHRE, ground: 4, storey: 3, storeys: 3, seed: 24, fascia: BOTTLE_GREEN,
+          units: [{ kind: 'door' }, { kind: 'shop', bays: 3, light: [4000, 1.6], wall: [0.82, 0.86, 0.82], furniture: PRODUCE, sign: 'ALIMENTARI' }],
+        },
+        {
+          name: 'F4', side: 'far', span: [-33, -19.5], skin: 'brick', tint: CREAM_PAINTED, ground: 4.1, storey: 3, storeys: 4, seed: 25,
+          units: [{ kind: 'shutter' }, { kind: 'door' }, { kind: 'shutter' }, { kind: 'shutter' }],
+        },
+        {
+          name: 'F5', side: 'far', span: [-46, -33], skin: 'brick', tint: DARK_BRICK, ground: 4.2, storey: 3, storeys: 5, seed: 26, fascia: OXBLOOD,
+          units: [{ kind: 'cafe', bays: 2, light: [2700, 1.5], wall: [0.72, 0.5, 0.36], furniture: COUNTER }, { kind: 'door' }, { kind: 'shutter' }],
+        },
+        // The near side, facing −z
+        {
+          name: 'N1', side: 'near', span: [20, 40], skin: 'brick', tint: BRICK, ground: 4, storey: 3, storeys: 3, seed: 31,
+          units: [{ kind: 'shutter' }, { kind: 'door' }, { kind: 'shutter' }, { kind: 'shutter' }, { kind: 'door' }, { kind: 'shutter' }],
+        },
+        {
+          name: 'N2', side: 'near', span: [4, 20], skin: 'stucco', tint: CREAM, ground: 4.1, storey: 3, storeys: 4, seed: 32, fascia: OXBLOOD,
+          units: [{ kind: 'shutter' }, { kind: 'cafe', bays: 2, light: [2700, 1.5], wall: [0.74, 0.52, 0.38], furniture: COUNTER }, { kind: 'door' }, { kind: 'shutter' }],
+        },
+        {
+          name: 'N3', side: 'near', span: [-12, 4], skin: 'brick', tint: DARK_BRICK, ground: 4, storey: 3, storeys: 3, seed: 33,
+          // the shop across from the car warms its flank
+          units: [{ kind: 'shop', bays: 2, light: [3000, 1.8], wall: [0.88, 0.76, 0.6], furniture: PRODUCE }, { kind: 'door' }, { kind: 'shutter' }, { kind: 'shutter' }],
+        },
+        {
+          // the softbox spans x −22 → −30, which the car's flank mirrors
+          name: 'N4', side: 'near', span: [-32, -12], skin: 'brick', tint: GREY_PAINTED, ground: 4.1, storey: 3, storeys: 4, seed: 34, bays: 6,
+          units: [
+            { kind: 'shutter', width: 3.4 },
+            { kind: 'door', width: 3.3 },
+            { kind: 'shutter', width: 3.3 },
+            { kind: 'shop', width: 8, light: [4500, 2.5], wall: [1, 1, 1] },
+            { kind: 'door', width: 2 },
+          ],
+        },
+        {
+          name: 'N5', side: 'near', span: [-46, -32], skin: 'stucco', tint: OCHRE, ground: 4.1, storey: 3, storeys: 4, seed: 35,
+          units: [{ kind: 'shutter' }, { kind: 'door' }, { kind: 'shutter' }, { kind: 'shutter' }, { kind: 'shutter' }],
+        },
+        // The end buildings, across the street: W low, so the sky opens above it, with the HOTEL lobby and sign
+        {
+          name: 'W', side: 'west', skin: 'stucco', tint: WARM_PLASTER, ground: 4.4, storey: 3.3, storeys: 1, parapet: 0.7, seed: 41,
+          fasciaSpan: [3.3, 4.3], glazingTop: 3.2,
+          rooms: [[[2700, 1.1], null, [3000, 0.9, 0.45], [2700, 0.7], null]],
+          units: [{ kind: 'shutter' }, { kind: 'shop', lobby: true, bays: 3, light: [3000, 2.6], wall: [0.86, 0.72, 0.56], furniture: [null, DESK, null], sign: 'HOTEL' }, { kind: 'shutter' }],
+        },
+        {
+          name: 'E', side: 'east', skin: 'stucco', tint: PALE_PLASTER, ground: 4.1, storey: 3, storeys: 3, seed: 42, fascia: BOTTLE_GREEN,
+          units: [{ kind: 'shop', bays: 2, light: [3200, 1.4], wall: [0.84, 0.8, 0.7], furniture: SHELVES }, { kind: 'door' }, { kind: 'shutter' }, { kind: 'shutter' }],
+        },
+      ]
+
+      const mulberry32 = (seed) => () => {
+        seed = (seed + 0x6d2b79f5) | 0
+        let t = Math.imul(seed ^ (seed >>> 15), 1 | seed)
+        t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t
+        return ((t ^ (t >>> 14)) >>> 0) / 4294967296
+      }
+
+      const lightOf = ([temperature, level]) => kelvin(temperature).multiplyScalar(level).toArray()
+      // A room's decor (doorway centre, curtain share, fabric, picture centre) as one integer, in hundredths: exact in a
+      // float, which the window material decodes
+      const decorCode = ([doorway, curtain, fabric, picture]) => Math.round(doorway * 100) + 101 * (Math.round(curtain * 100) + 31 * (fabric + 4 * Math.round(picture * 100)))
+
+      // Merged geometry
+
+      const vector3 = (x, y, z) => new THREE.Vector3(x, y, z)
+      const UP = vector3(0, 1, 0)
+      const DOWN = vector3(0, -1, 0)
+      // m to the right along a vertical face facing n, seen from outside
+      const alongFace = (p, n) => p.x * n.z - p.z * n.x
+
+      // uv in metres on the plane a face lies in, u to the right as seen from outside and v up, so the normal map's
+      // derivative tangents follow the texture.
+      const faceUV = (p, n) => (Math.abs(n.y) > 0.5 ? [p.x, n.y > 0 ? -p.z : p.z] : [alongFace(p, n), p.y])
+
+      // One mesh's vertices, with per-vertex attributes given by name and default value.
+      class Batch {
+        constructor(attributes = {}) {
+          this.defaults = attributes
+          this.arrays = { position: [], normal: [], uv: [] }
+          for (const name in attributes) this.arrays[name] = []
+          this.index = []
+          this.count = 0
+        }
+
+        vertex(p, n, uv, values) {
+          this.arrays.position.push(p.x, p.y, p.z)
+          this.arrays.normal.push(n.x, n.y, n.z)
+          this.arrays.uv.push(...uv)
+          for (const name in this.defaults) this.arrays[name].push(...(values[name] ?? this.defaults[name]))
+          return this.count++
+        }
+
+        // Four corners, counter-clockwise from the front.
+        quad(corners, normal, values = {}, uvs = null) {
+          const start = this.count
+          corners.forEach((p, i) => this.vertex(p, normal, uvs?.[i] ?? faceUV(p, normal), values))
+          this.index.push(start, start + 1, start + 2, start, start + 2, start + 3)
+        }
+
+        // A three.js geometry, placed by `matrix`.
+        add(geometry, matrix, values = {}) {
+          geometry.applyMatrix4(matrix)
+          const position = geometry.getAttribute('position')
+          const normal = geometry.getAttribute('normal')
+          const texcoord = geometry.getAttribute('uv')
+          const start = this.count
+          const p = new THREE.Vector3()
+          const n = new THREE.Vector3()
+          for (let i = 0; i < position.count; i++) this.vertex(p.fromBufferAttribute(position, i), n.fromBufferAttribute(normal, i), [texcoord.getX(i), texcoord.getY(i)], values)
+          const index = geometry.getIndex()
+          for (let i = 0; i < (index ? index.count : position.count); i++) this.index.push(start + (index ? index.getX(i) : i))
+          geometry.dispose()
+        }
+
+        geometry() {
+          const geometry = new THREE.BufferGeometry()
+          for (const [name, array] of Object.entries(this.arrays)) {
+            const size = name === 'uv' ? 2 : name === 'position' || name === 'normal' ? 3 : this.defaults[name].length
+            geometry.setAttribute(name, new THREE.Float32BufferAttribute(array, size))
+          }
+          geometry.setIndex(this.index)
+          return geometry
+        }
+      }
+
+      // A facade's frame: u along it, v up, w out toward the street.
+      const frameOf = ({ side, span }) => {
+        if (side === 'far') return { origin: vector3(span[0], 0, FAR_FACADE_Z), U: vector3(1, 0, 0), W: vector3(0, 0, 1), length: span[1] - span[0] }
+        if (side === 'near') return { origin: vector3(span[1], 0, NEAR_FACADE_Z), U: vector3(-1, 0, 0), W: vector3(0, 0, -1), length: span[1] - span[0] }
+        const length = NEAR_FACADE_Z - FAR_FACADE_Z
+        if (side === 'west') return { origin: vector3(STREET_X[0], 0, NEAR_FACADE_Z), U: vector3(0, 0, -1), W: vector3(1, 0, 0), length }
+        return { origin: vector3(STREET_X[1], 0, FAR_FACADE_Z), U: vector3(0, 0, 1), W: vector3(-1, 0, 0), length }
+      }
+      const at = (frame, u, v, w) => frame.origin.clone().addScaledVector(frame.U, u).addScaledVector(UP, v).addScaledVector(frame.W, w)
+
+      // A box in a facade's frame, without its back: nothing in the street sees a face pointing into a building.
+      const box = (batch, frame, u0, u1, v0, v1, w0, w1, values = {}) => {
+        if (u1 - u0 < 1e-3 || v1 - v0 < 1e-3 || w1 - w0 < 1e-3) return
+        const P = (u, v, w) => at(frame, u, v, w)
+        const { U, W } = frame
+        batch.quad([P(u0, v0, w1), P(u1, v0, w1), P(u1, v1, w1), P(u0, v1, w1)], W, values)
+        batch.quad([P(u1, v0, w1), P(u1, v0, w0), P(u1, v1, w0), P(u1, v1, w1)], U, values)
+        batch.quad([P(u0, v0, w0), P(u0, v0, w1), P(u0, v1, w1), P(u0, v1, w0)], U.clone().negate(), values)
+        batch.quad([P(u0, v0, w0), P(u1, v0, w0), P(u1, v0, w1), P(u0, v0, w1)], DOWN, values)
+        batch.quad([P(u0, v1, w1), P(u1, v1, w1), P(u1, v1, w0), P(u0, v1, w0)], UP, values)
+      }
+
+      // The facades
+
+      const facade = (building, batches, signs) => {
+        const frame = frameOf(building)
+        const L = frame.length
+        const rng = mulberry32(building.seed)
+        const { ground: G, storey: S, storeys } = building
+        const H = G + storeys * S
+        const skinValues = { tint: building.tint }
+        const skin = batches[building.skin]
+        const wall = (u0, u1, v0, v1, w0 = -WALL, w1 = 0) => box(skin, frame, u0, u1, v0, v1, w0, w1, skinValues)
+        const stone = (u0, u1, v0, v1, w0, w1) => box(batches.stone, frame, u0, u1, v0, v1, w0, w1)
+        const paint = (u0, u1, v0, v1, w0, w1, color, shutter = 0, leaf) => box(batches.paint, frame, u0, u1, v0, v1, w0, w1, { paint: [...color, shutter], leaf })
+        const frameColor = building.skin === 'stucco' ? WHITE_FRAME : GREEN_FRAME
+        const fasciaColor = building.fascia ?? BLACK
+        const doorColor = building.door ?? [BOTTLE_GREEN, OXBLOOD, BLACK][Math.floor(rng() * 3)]
+        // A pane of glass, w behind the facade plane, with its room's attributes.
+        const pane = (u0, u1, v0, v1, w, { depth = 4, ceiling, sill, kind = ROOM_KINDS.room, light = [0, 0, 0], wall = [0.7, 0.7, 0.7], blind = 0, furniture = [0, 0, 0, 0], decor = [0, 0, 0, 0], frame: color = frameColor }) => {
+          const corners = [at(frame, u0, v0, w), at(frame, u1, v0, w), at(frame, u1, v1, w), at(frame, u0, v1, w)]
+          batches.glass.quad(corners, frame.W, {
+            pane: [alongFace(corners[0], frame.W), v0, u1 - u0, v1 - v0],
+            room: [depth, ceiling, sill, kind],
+            light,
+            tint: [...wall, blind],
+            furniture,
+            // the decor packed into one float: position, normal and these six attributes fill WebGPU's 8 vertex buffers
+            frame: [...color, decorCode(decor)],
+          })
+        }
+
+        // Bays: given, or seeded around 3.1 m
+        const bayCount = typeof building.bays === 'number' ? building.bays : building.units.reduce((sum, unit) => sum + (unit.bays ?? 1), 0)
+        let bays = Array.isArray(building.bays) ? building.bays : Array.from({ length: bayCount }, () => 1 + (rng() - 0.5) * 0.12)
+        const total = bays.reduce((a, b) => a + b, 0)
+        bays = bays.map((bay) => (bay * L) / total)
+        const bayEdges = [0]
+        for (const bay of bays) bayEdges.push(bayEdges.at(-1) + bay)
+        const ratio = building.ratio ?? 0.38 + rng() * 0.06
+        const corniceDepth = building.cornice ?? 0.85 + rng() * 0.35
+
+        // Upper floors: piers between the window columns, spandrels between their windows
+        const columns = bays.map((bay, i) => {
+          const centre = (bayEdges[i] + bayEdges[i + 1]) / 2
+          const width = Math.min(1.2, ratio * bay)
+          return [centre - width / 2, centre + width / 2]
+        })
+        let cursor = 0
+        for (const [a, b] of columns) {
+          wall(cursor, a, G, H)
+          cursor = b
+        }
+        wall(cursor, L, G, H)
+        const rooms = upperRooms(building, bays.length, rng)
+        // Louvred shutters, painted: open flat against the wall beside the window or ajar, or closed in its reveal over a
+        // dark room, or one leaf of each
+        const shutterRandom = mulberry32(building.seed * 31 + 7)
+        const louvreColor = building.skin === 'stucco' ? [0.1, 0.065, 0.04] : [0.045, 0.11, 0.065]
+        // the leaf's front face in its uv, which the paint material frames: u0, u1, v0, v1
+        const faceU = (u, w) => alongFace(at(frame, u, 0, w), frame.W)
+        const louvres = (u0, u1, v0, v1, w0, w1) => {
+          const [s0, s1] = [faceU(u0, w1), faceU(u1, w1)].sort((a, b) => a - b)
+          paint(u0, u1, v0, v1, w0, w1, louvreColor, LOUVRED, [s0, s1, v0, v1])
+        }
+        const leafWidth = Math.min(...columns.map(([a, b]) => (b - a) / 2), ...columns.slice(1).map(([a], i) => (a - columns[i][1] - 0.12) / 2))
+        // A leaf ajar: hinged at the window's edge and turned `angle` out of the wall, toward −U (side −1) or +U (+1);
+        // both faces framed as the flat ones are
+        const swingRandom = mulberry32(building.seed * 131 + 3)
+        const ajar = (hinge, side, v0, v1, angle) => {
+          const U = frame.U.clone().multiplyScalar(side * Math.cos(angle)).addScaledVector(frame.W, Math.sin(angle))
+          const W = U.clone().cross(UP)
+          const f = { origin: at(frame, hinge, 0, 0.02), U, W }
+          const P = (u, v, w) => at(f, u, v, w)
+          const [u0, u1, w0, w1] = [0.02, leafWidth, -0.0175, 0.0175]
+          const face = (w, normal) => {
+            const [s0, s1] = [alongFace(P(u0, 0, w), normal), alongFace(P(u1, 0, w), normal)].sort((a, b) => a - b)
+            return { paint: [...louvreColor, LOUVRED], leaf: [s0, s1, v0, v1] }
+          }
+          const edge = { paint: [...louvreColor, LOUVRED] }
+          const back = W.clone().negate()
+          batches.paint.quad([P(u0, v0, w1), P(u1, v0, w1), P(u1, v1, w1), P(u0, v1, w1)], W, face(w1, W))
+          batches.paint.quad([P(u1, v0, w0), P(u0, v0, w0), P(u0, v1, w0), P(u1, v1, w0)], back, face(w0, back))
+          batches.paint.quad([P(u1, v0, w1), P(u1, v0, w0), P(u1, v1, w0), P(u1, v1, w1)], U, edge)
+          batches.paint.quad([P(u0, v0, w0), P(u0, v0, w1), P(u0, v1, w1), P(u0, v1, w0)], U.clone().negate(), edge)
+          batches.paint.quad([P(u0, v0, w0), P(u1, v0, w0), P(u1, v0, w1), P(u0, v0, w1)], DOWN, edge)
+          batches.paint.quad([P(u0, v1, w1), P(u1, v1, w1), P(u1, v1, w0), P(u0, v1, w0)], UP, edge)
+        }
+        columns.forEach(([a, b], bay) => {
+          let bottom = G
+          for (let floor = 0; floor < storeys; floor++) {
+            const sill = G + floor * S + SILL
+            const head = sill + WINDOW_HEIGHT
+            wall(a, b, bottom, sill - 0.07)
+            bottom = head
+            stone(a - 0.08, b + 0.08, sill - 0.07, sill, -0.18, 0.12)
+            stone(a - 0.1, b + 0.1, head, head + 0.25, -0.01, 0.02)
+            const room = rooms[floor][bay]
+            pane(a, b, sill, head, -0.18, { ceiling: Math.max(S - 0.25, SILL + WINDOW_HEIGHT + 0.05), sill: SILL, ...room })
+            const dark = room.light.every((c) => c === 0)
+            const pick = shutterRandom()
+            const [left, right] = dark && pick < 0.35 ? ['closed', 'closed'] : pick < (dark ? 0.5 : 0.1) ? ['closed', 'open'] : ['open', 'open']
+            // open leaves: ajar more often beside a lit room
+            const swing = () => (swingRandom() < (dark ? 0.3 : 0.6) ? THREE.MathUtils.degToRad(20 + swingRandom() * 60) : 0)
+            const [leftSwing, rightSwing] = [swing(), swing()]
+            if (left === 'open' && leftSwing) ajar(a - 0.03, -1, sill, head, leftSwing)
+            else if (left === 'open') louvres(a - 0.03 - leafWidth, a - 0.03, sill, head, 0, 0.04)
+            else louvres(a, (a + b) / 2, sill, head, -0.1, -0.06)
+            if (right === 'open' && rightSwing) ajar(b + 0.03, 1, sill, head, rightSwing)
+            else if (right === 'open') louvres(b + 0.03, b + 0.03 + leafWidth, sill, head, 0, 0.04)
+            else louvres((a + b) / 2, b, sill, head, -0.1, -0.06)
+          }
+          wall(a, b, bottom, H)
+        })
+
+        // String course, cornice, parapet and coping
+        stone(0, L, G, G + 0.3, -0.01, 0.1)
+        let v = H
+        for (const [height, projection] of CORNICE) {
+          stone(0, L, v, v + height, -WALL, projection * corniceDepth)
+          v += height
+        }
+        const top = v + (building.parapet ?? PARAPET) + COPING
+        wall(0, L, v, top - COPING, -0.3, 0)
+        stone(0, L, top - COPING, top, -0.35, 0.05)
+
+        // The ground floor: units between stone pilasters
+        const [fasciaBottom, fasciaTop] = building.fasciaSpan ?? [G - 0.85, G - 0.2]
+        const glazingTop = building.glazingTop ?? G - 0.95
+        const units = []
+        let bay = 0
+        let u = 0
+        for (const unit of building.units) {
+          const width = unit.width ?? bayEdges[bay + (unit.bays ?? 1)] - bayEdges[bay]
+          const inner = unit.width ? [] : bayEdges.slice(bay + 1, bay + (unit.bays ?? 1))
+          units.push({ ...unit, u0: u, u1: u + width, inner })
+          u += width
+          bay += unit.bays ?? 1
+        }
+        const fasciaKinds = ['cafe', 'shop', 'shutter']
+        units.forEach((unit, i) => {
+          const left = unit.u0 === 0 ? [0, PILASTER] : [unit.u0 - PILASTER / 2, unit.u0 + PILASTER / 2]
+          const faced = fasciaKinds.includes(unit.kind) || fasciaKinds.includes(units[i - 1]?.kind)
+          pilaster(left, faced)
+        })
+        pilaster([L - PILASTER, L], fasciaKinds.includes(units.at(-1).kind))
+        function pilaster([a, b], faced) {
+          wall(a, b, FOOT, G)
+          stone(a, b, FOOT, G, -0.01, 0.12)
+          if (faced) stone(a + 0.04, b - 0.04, fasciaBottom - 0.18, fasciaTop + 0.06, -0.01, 0.2) // a console beside the fascia
+        }
+
+        for (const unit of units) {
+          const a = unit.u0 + (unit.u0 === 0 ? PILASTER : PILASTER / 2)
+          const c = unit.u1 - (Math.abs(unit.u1 - L) < 1e-6 ? PILASTER : PILASTER / 2)
+          const light = unit.light ? lightOf(unit.light) : [0, 0, 0]
+          if (unit.kind === 'cafe' || unit.kind === 'shop') {
+            wall(a, c, glazingTop, G)
+            paint(a, c, fasciaBottom, fasciaTop, -0.01, 0.12, fasciaColor)
+            if (unit.sign) signs.push({ frame, u: (unit.u0 + unit.u1) / 2, v: (fasciaBottom + fasciaTop) / 2, w: 0.125, text: unit.sign, board: fasciaColor })
+            // Panes: one per bay, between slimmer pilasters, or split into lights of at most 3.2 m by mullions
+            const edges = [a]
+            for (const edge of unit.inner) {
+              wall(edge - 0.2, edge + 0.2, FOOT, glazingTop)
+              stone(edge - 0.2, edge + 0.2, FOOT, fasciaBottom, -0.01, 0.08)
+              edges.push(edge - 0.2, edge + 0.2)
+            }
+            edges.push(c)
+            const perPane = typeof unit.furniture?.[0] !== 'number'
+            let index = 0
+            for (let i = 0; i < edges.length; i += 2) {
+              const [p0, p1] = [edges[i], edges[i + 1]]
+              const lights = Math.ceil((p1 - p0) / 3.2)
+              const share = (p1 - p0) / lights
+              paint(p0, p1, FOOT, RISER, -WALL, -0.15, fasciaColor)
+              for (let j = 0; j < lights; j++) {
+                const q0 = p0 + j * share + (j > 0 ? 0.05 : 0)
+                const q1 = p0 + (j + 1) * share - (j < lights - 1 ? 0.05 : 0)
+                if (j > 0) paint(q0 - 0.1, q0, RISER, glazingTop, -WALL, -0.2, fasciaColor)
+                pane(q0, q1, RISER, glazingTop, -0.25, {
+                  depth: 6,
+                  ceiling: G - 0.3,
+                  sill: RISER,
+                  kind: ROOM_KINDS[unit.lobby ? 'lobby' : unit.kind],
+                  light,
+                  wall: unit.wall,
+                  furniture: (perPane ? unit.furniture?.[index++] : unit.furniture) ?? undefined, // null: the pane's default, no furniture
+                  frame: SHOP_FRAME,
+                })
+              }
+            }
+          } else if (unit.kind === 'shutter' || unit.kind === 'garage') {
+            const head = unit.kind === 'garage' ? Math.min(3.4, glazingTop + 0.2) : glazingTop
+            wall(a, c, head, G)
+            if (unit.kind === 'shutter') paint(a, c, fasciaBottom, fasciaTop, -0.01, 0.12, fasciaColor)
+            else stone(a - 0.1, c + 0.1, head, head + 0.3, -0.01, 0.04)
+            paint(a, c, FOOT, head, -WALL, -0.12, [0.22, 0.22, 0.22], GALVANISED)
+          } else if (unit.kind === 'door') {
+            const centre = (a + c) / 2
+            const [d0, d1] = [centre - 0.6, centre + 0.6]
+            wall(a, d0 - 0.15, FOOT, G)
+            wall(d1 + 0.15, c, FOOT, G)
+            wall(d0 - 0.15, d1 + 0.15, 3.4, G)
+            wall(d0 - 0.15, d0, FOOT, 3.2, -WALL, -0.01)
+            wall(d1, d1 + 0.15, FOOT, 3.2, -WALL, -0.01)
+            wall(d0, d1, 3.2, 3.4, -WALL, -0.01)
+            // A stone surround, a step, the door and its lit transom
+            stone(d0 - 0.15, d0, FOOT, 3.2, -0.01, 0.05)
+            stone(d1, d1 + 0.15, FOOT, 3.2, -0.01, 0.05)
+            stone(d0 - 0.15, d1 + 0.15, 3.2, 3.4, -0.01, 0.07)
+            stone(d0 - 0.1, d1 + 0.1, FOOT, SIDEWALK_HEIGHT + 0.12, -0.3, 0.18)
+            paint(d0, d1, FOOT, 2.6, -WALL, -0.25, doorColor)
+            paint(d0, d1, 2.6, 2.7, -WALL, -0.22, doorColor)
+            const lit = unit.light ?? (rng() < 0.4 ? [3000, 0.3 + rng() * 0.3] : null)
+            pane(d0, d1, 2.7, 3.2, -0.25, { ceiling: 3.6, sill: 2.7, kind: ROOM_KINDS.shop, light: lit ? lightOf(lit) : [0, 0, 0], wall: [0.8, 0.7, 0.55], frame: doorColor })
+          } else wall(a, c, FOOT, G)
+        }
+        return { frame, length: L, top }
+      }
+
+      // Upper rooms by floor and bay: flats of two bays, a third of them lit; a building's `rooms` sets their lights
+      // and blinds.
+      function upperRooms(building, bays, rng) {
+        const rooms = []
+        // A doorway or a picture on the back wall, curtains and their fabric: (doorway centre, curtain share, fabric,
+        // picture centre) as shares of the room's width, 0 for none
+        const dress = mulberry32(building.seed * 7919 + 1)
+        const decor = () => {
+          const doorway = dress() < 0.55 ? 0.2 + dress() * 0.6 : 0
+          const curtain = dress() < 0.6 ? 0.12 + dress() * 0.12 : 0
+          const fabric = Math.floor(dress() * 4)
+          const picture = !doorway && dress() < 0.6 ? 0.3 + dress() * 0.4 : 0
+          return [doorway, curtain, fabric, picture]
+        }
+        for (let floor = 0; floor < building.storeys; floor++) {
+          const row = []
+          for (let bay = 0; bay < bays; bay += 2) {
+            const flatLit = rng() < 0.36
+            const pick = rng()
+            const [temperature, scale] = pick < 0.7 ? [2700, 1] : pick < 0.85 ? [3200, 1] : pick < 0.95 ? [4000, 1] : [7000, 0.5]
+            const level = (0.5 + rng() * 0.8) * scale
+            const wall = ROOM_WALLS[Math.floor(rng() * ROOM_WALLS.length)]
+            for (let i = bay; i < Math.min(bay + 2, bays); i++) {
+              const lit = flatLit && rng() < 0.85
+              const blind = rng() < 0.35 ? 0.15 + rng() * 0.45 : 0
+              // a sofa, sideboard or bed against the back half of the room, or nothing
+              const start = 0.05 + rng() * 0.35
+              const furniture = rng() < 0.65 ? [2.6 + rng() * 0.8, start, start + 0.3 + rng() * 0.3, 0.55 + rng() * 0.4] : [0, 0, 0, 0]
+              row.push({ light: lit ? lightOf([temperature, level * (0.85 + rng() * 0.3)]) : [0, 0, 0], wall, blind, furniture, decor: decor() })
+            }
+          }
+          const fixed = building.rooms?.[floor]
+          if (fixed) {
+            fixed.forEach((room, bay) => {
+              row[bay].light = room ? lightOf(room) : [0, 0, 0]
+              row[bay].blind = room?.[2] ?? (room ? 0 : row[bay].blind)
+            })
+          }
+          rooms.push(row)
+        }
+        return rooms
+      }
+
+      // Where a building rises above its neighbour on the same side, its side wall closes the gap behind.
+      const partyWalls = (built, batches) => {
+        for (const side of ['far', 'near']) {
+          const row = built.filter(({ building }) => building.side === side).sort((a, b) => a.building.span[0] - b.building.span[0])
+          for (let i = 0; i < row.length - 1; i++) {
+            const [west, east] = [row[i], row[i + 1]]
+            if (Math.abs(west.top - east.top) < 0.1) continue
+            const [tall, low] = west.top > east.top ? [west, east] : [east, west]
+            // the shared edge, in the taller's frame: its +x end on the far side, its −x end on the near side
+            const atEnd = (tall === west) === (side === 'far')
+            const [u0, u1] = atEnd ? [tall.length - WALL, tall.length] : [0, WALL]
+            box(batches[tall.building.skin], tall.frame, u0, u1, low.top - 1, tall.top, -PARTY_WALL_DEPTH, 0, { tint: tall.building.tint })
+          }
+        }
+      }
+
+      // Above the end building, in the slot of sky: chimneys, a stair house and an aerial on its roof, and behind it a row
+      // of lower roofs in the haze.
+      const skyline = (built, batches) => {
+        const { frame, top } = built.find(({ building }) => building.name === 'W')
+        const darkBrick = { tint: DARK_BRICK }
+        // Chimney stacks with stone caps and pots, along the roof behind the parapet
+        for (const [u, w, rise] of [
+          [2.6, -2.2, 2.2],
+          [7.4, -4.5, 2.8],
+          [11.8, -2.6, 1.9],
+        ]) {
+          box(batches.brick, frame, u - 0.45, u + 0.45, top - 1, top + rise, w - 0.35, w + 0.35, darkBrick)
+          box(batches.stone, frame, u - 0.52, u + 0.52, top + rise, top + rise + 0.1, w - 0.42, w + 0.42)
+          for (const du of [-0.2, 0.2]) {
+            const pot = new THREE.CylinderGeometry(0.09, 0.12, 0.45, 8, 1, true).translate(0, 0.225, 0)
+            batches.stone.add(pot, new THREE.Matrix4().makeTranslation(at(frame, u + du, top + rise + 0.1, w)))
+          }
+        }
+        // A stair house, set back
+        box(batches.stucco, frame, 4, 6.8, top - 1, top + 2.5, -9, -6.5, { tint: PALE_PLASTER })
+        box(batches.stone, frame, 3.9, 6.9, top + 2.5, top + 2.62, -9.1, -6.4)
+        // An aerial: a mast and three crossbars
+        const mast = at(frame, 9.6, top, -6)
+        batches.iron.add(new THREE.BoxGeometry(0.05, 3.2, 0.05).translate(0, 1.6, 0), new THREE.Matrix4().makeTranslation(mast))
+        for (const [y, length] of [
+          [2.4, 1.4],
+          [2.75, 1.1],
+          [3.05, 0.8],
+        ])
+          batches.iron.add(new THREE.BoxGeometry(0.04, 0.04, length).translate(0, y, 0), new THREE.Matrix4().makeTranslation(mast))
+        // Lower roofs behind it, x −60 on
+        const behind = { origin: vector3(-60, 0, 13), U: vector3(0, 0, -1), W: vector3(1, 0, 0), length: 22 }
+        for (const [u0, u1, height, tint] of [
+          [0, 7, 11.5, GREY_STUCCO],
+          [7, 12.5, 13.5, OCHRE],
+          [12.5, 22, 12, PALE_PLASTER],
+        ]) {
+          box(batches.stucco, behind, u0, u1, 6, height, -10, 0, { tint })
+          box(batches.stone, behind, u0, u1, height, height + 0.15, -10, 0.2)
+        }
+      }
+
+      // Signs
+
+      // One atlas in three rows of 128 px: CAFFÈ and ALIMENTARI filled, HOTEL stroked as tubes, sharp in R and blurred in
+      // G for the halo.
+      const SIGN_REGIONS = {
+        CAFFÈ: { size: [5, 0.5], uv: [0, 1 - 115.2 / 384, 1, 1 - 12.8 / 384] }, // 1024 × 102 px: the plane's 10:1
+        HOTEL: { size: [6, 1.1], uv: [0.159, 1 / 3, 0.841, 2 / 3] }, // 698 × 128 px: the plane's 5.45:1
+        ALIMENTARI: { size: [5, 0.5], uv: [0, 1 - 371.2 / 384, 1, 1 - 268.8 / 384] },
+      }
+      const signAtlas = () => {
+        const canvas = document.createElement('canvas')
+        canvas.width = 1024
+        canvas.height = 384
+        const draw = canvas.getContext('2d')
+        draw.fillStyle = '#000'
+        draw.fillRect(0, 0, canvas.width, canvas.height)
+        draw.globalCompositeOperation = 'lighter'
+        draw.textAlign = 'center'
+        draw.textBaseline = 'alphabetic'
+        for (const [style, filter] of [
+          ['#f00', 'none'],
+          ['#0f0', 'blur(16px)'],
+        ]) {
+          draw.filter = filter
+          draw.fillStyle = draw.strokeStyle = style
+          draw.font = '600 96px Georgia, serif'
+          draw.letterSpacing = '6px'
+          draw.fillText('CAFFÈ', 512 + 3, 64 + 37)
+          draw.font = '600 80px Georgia, serif'
+          draw.letterSpacing = '10px'
+          draw.fillText('ALIMENTARI', 512 + 5, 320 + 30)
+          // HOTEL's caps fill 0.8 m of the board's 1.1, the halo the rest
+          draw.font = 'bold 130px Helvetica, Arial, sans-serif'
+          draw.letterSpacing = '36px'
+          draw.lineWidth = 8
+          draw.lineJoin = draw.lineCap = 'round'
+          draw.strokeText('HOTEL', 512 + 18, 192 + 47)
+        }
+        const atlas = new THREE.CanvasTexture(canvas)
+        atlas.anisotropy = 8
+        return atlas
+      }
+
+      // Lamps: a base, a tapered post, a four-sided lantern and a cone cap
+
+      const lamp = (iron, lanterns, x, z) => {
+        const place = new THREE.Matrix4().makeTranslation(x, 0, z)
+        const y = SIDEWALK_HEIGHT
+        const flat = (geometry) => {
+          const faceted = geometry.toNonIndexed()
+          faceted.computeVertexNormals()
+          geometry.dispose()
+          return faceted
+        }
+        const square = (top, bottom, height) => new THREE.CylinderGeometry(top / Math.SQRT2, bottom / Math.SQRT2, height, 4, 1, false, Math.PI / 4)
+        iron.add(new THREE.CylinderGeometry(0.12, 0.15, 0.5, 12).translate(0, y + 0.25, 0), place)
+        iron.add(new THREE.CylinderGeometry(0.09, 0.12, 0.08, 12, 1, true).translate(0, y + 0.54, 0), place)
+        iron.add(new THREE.CylinderGeometry(0.055, 0.075, 3.3, 10, 1, true).translate(0, y + 1.65, 0), place)
+        const [bottom, top] = [LANTERN_Y - 0.225, LANTERN_Y + 0.225]
+        iron.add(new THREE.CylinderGeometry(0.11, 0.05, 0.1, 8).translate(0, bottom - 0.05, 0), place)
+        lanterns.add(flat(square(0.32, 0.26, 0.45)).translate(0, LANTERN_Y, 0), place)
+        // corner bars, the cap and a finial
+        for (const [sx, sz] of [
+          [1, 1],
+          [1, -1],
+          [-1, 1],
+          [-1, -1],
+        ]) {
+          const bar = new THREE.BoxGeometry(0.025, 0.47, 0.025)
+          bar.rotateZ(-sx * 0.066).rotateX(sz * 0.066)
+          iron.add(bar.translate(sx * 0.145, LANTERN_Y, sz * 0.145), place)
+        }
+        iron.add(flat(square(0.36, 0.36, 0.03)).translate(0, top + 0.015, 0), place)
+        iron.add(flat(new THREE.ConeGeometry(0.4 / Math.SQRT2, 0.2, 4, 1, false, Math.PI / 4)).translate(0, top + 0.13, 0), place)
+        iron.add(new THREE.ConeGeometry(0.025, 0.14, 6).translate(0, top + 0.3, 0), place)
+      }
+
+      // Materials
+
+      // Facades darken where the street splashes them, and lose their sheen there. The lanterns wash their ground
+      // floors at 0.3 of their light, which keeps the walls in the blue.
+      const splash = smoothstep(0.14, 0.9, positionWorld.y).oneMinus()
+      const facadeMaterial = (name, maps, size, { color, roughness = (r) => r, metalness = float(0), ao = (a) => a, normal = (n) => n }) => {
+        const uvNode = uv().div(size)
+        const arm = texture(maps.arm, uvNode)
+        const albedo = color(texture(maps.color, uvNode).rgb).mul(splash.mul(-0.35).add(1))
+        return new THREE.MeshStandardNodeMaterial({
+          name,
+          colorNode: albedo,
+          emissiveNode: albedo.mul(pools(normalWorld)).mul(0.3 / Math.PI),
+          roughnessNode: mix(roughness(arm.g), 0.5, splash),
+          metalnessNode: metalness,
+          normalNode: normal(normalMap(texture(maps.normal, uvNode))),
+          aoNode: ao(arm.r),
+        })
+      }
+
+      // The room behind each pane, by interior mapping: the view ray from the glass to the first face of a box two panes
+      // wide (a shop's four), floor to ceiling and `depth` deep. Every number comes from the pane's attributes. The
+      // dressing is flat: 2D shapes on the faces and on planes across and along the room, faded where they would shrink
+      // under a few pixels.
+      const windowMaterial = (windows) => {
+        const pane = attribute('pane', 'vec4') // u0, v0, width, height
+        const room = attribute('room', 'vec4') // depth, ceiling, sill, kind (0 room, 1 café, 2 shop, 3 lobby)
+        const light = attribute('light', 'vec3')
+        const tint = attribute('tint', 'vec4') // wall colour, blind
+        const furniture = attribute('furniture', 'vec4') // distance behind the glass, left, right, height
+        const frameAttribute = attribute('frame', 'vec4') // frame colour, decor code
+        const frameColor = frameAttribute.rgb
+        // Rooms' decor: doorway centre, curtain share, fabric, picture centre
+        const code = frameAttribute.w
+        const code1 = code.add(0.5).div(101).floor()
+        const code2 = code1.add(0.5).div(31).floor()
+        const code3 = code2.add(0.5).div(4).floor()
+        const decor = vec4(code.sub(code1.mul(101)).div(100), code1.sub(code2.mul(31)).div(100), code2.sub(code3.mul(4)), code3.div(100))
+        const N = normalWorldGeometry
+        const U = vec3(N.z, 0, N.x.negate())
+        const width = pane.z
+        const height = pane.w
+        const onPane = vec2(positionWorld.dot(U).sub(pane.x), positionWorld.y.sub(pane.y))
+        const rand = (n) => n.mul(12.9898).sin().mul(43758.5453).fract()
+        // A shape's antialiased coverage from its signed distance
+        const fill = (distance) => coverage(distance, fwidth(distance))
+
+        // The frame: 5 cm round the edge, a mullion at the middle and a transom at 70%
+        const edge = onPane.x.min(width.sub(onPane.x)).min(onPane.y).min(height.sub(onPane.y)).sub(0.05)
+        const bars = onPane.x.sub(width.mul(0.5)).abs().min(onPane.y.sub(height.mul(0.7)).abs()).sub(0.025)
+        const inFrame = edge.min(bars)
+        const frame = smoothstep(fwidth(inFrame).mul(-0.75), fwidth(inFrame).mul(0.75), inFrame).oneMinus()
+
+        const interior = Fn(() => {
+          const [depth, ceiling, sill, kind] = [room.x, room.y, room.z, room.w]
+          const home = step(kind, 0.5)
+          const cafe = step(0.5, kind).mul(step(kind, 1.5))
+          const shop = step(1.5, kind).mul(step(kind, 2.5))
+          const lobby = step(2.5, kind)
+          const hung = cafe.add(lobby) // pendants
+          // The box is two panes wide, a shop's four: its floor runs on behind the mullions.
+          const half = width.mul(shop.add(1))
+          const V = positionWorld.sub(cameraPosition).normalize()
+          const p = vec3(onPane.x.add(half).sub(width.mul(0.5)), onPane.y.add(sill), 0)
+          const d = vec3(V.dot(U), V.y, V.dot(N).negate())
+          const size = vec3(half.mul(2), ceiling, depth)
+          const t = size.mul(step(0, d)).sub(p).abs().div(d.abs().max(1e-5)).toVar()
+          const tHit = t.x.min(t.y).min(t.z).toVar()
+          const hit = p.add(d.mul(tHit)).toVar()
+          const back = step(t.z, t.x.min(t.y))
+          const side = back.oneMinus().mul(step(t.x, t.y))
+          const top = back.add(side).oneMinus().mul(step(0, d.y))
+          const bottom = back.add(side).add(top).oneMinus()
+          // A plane across the room `distance` behind the glass: where the ray meets it, and whether that's before the walls
+          const plane = (distance) => {
+            const tPlane = distance.div(d.z.max(1e-5))
+            return { at: p.add(d.mul(tPlane)).toVar(), front: step(tPlane, tHit) }
+          }
+
+          // The lamp under the ceiling's centre pools its light on the walls and floor, over the room's depth; the room's
+          // edges and corners darken.
+          const bulb = vec3(half, ceiling.sub(0.45), depth.mul(0.5))
+          const pool = (at) => exp(at.sub(bulb).dot(at.sub(bulb)).mul(float(-6.4).div(depth.mul(depth)))).mul(2.2).add(0.15)
+          const toEdge = hit.min(size.sub(hit)).add(vec3(side, top.add(bottom), back).mul(100))
+          const corners = smoothstep(0, 0.9, toEdge.x.min(toEdge.y).min(toEdge.z)).mul(0.55).add(0.45)
+
+          // Café: a counter under 1.05 m; behind the bar two shelves of backlit bottles, amber and green, under bright
+          // shelf lines
+          const shelf = hit.y.sub(1.5).abs().min(hit.y.sub(1.9).abs()).min(hit.y.sub(2.3).abs()).sub(0.015)
+          const shelves = smoothstep(fwidth(shelf).negate(), fwidth(shelf), shelf).oneMinus()
+          const column = hit.x.div(0.1)
+          const row = hit.y.sub(1.5).div(0.4)
+          const seed = rand(column.floor().add(row.floor().mul(37)).add(pane.x.mul(3.1)))
+          const across = column.fract().sub(0.5).abs().mul(0.1)
+          const up = row.fract().mul(0.4)
+          const tall = seed.mul(0.12).add(0.2)
+          const bottle = fill(across.sub(0.03).max(up.sub(tall.mul(0.62))).min(across.sub(0.01).max(up.sub(tall)))).mul(step(0.15, seed))
+          const glass = mix(mix(vec3(1.5, 0.75, 0.25), vec3(0.5, 1.2, 0.45), step(0.55, seed)), vec3(1.4, 1.3, 1.1), step(0.85, seed))
+          const bottles = mix(vec3(0.25), glass, bottle)
+          const barBack = mix(vec3(0.55), bottles, smoothstep(0.4, 0.15, fwidth(column))).mul(step(0, row).mul(step(row, 2)))
+          const cafeWall = mix(mix(vec3(1), barBack, step(1.5, hit.y).mul(step(hit.y, 2.3))), vec3(0.45), step(hit.y, 1.05))
+          // Lobby: panelled to a dado at 1 m
+          const lobbyWall = mix(vec3(1), vec3(0.5), step(hit.y, 1))
+          // Rooms: a doorway to a dark hall, or a framed picture
+          const doorway = fill(hit.x.sub(decor.x.mul(size.x)).abs().sub(0.45).max(hit.y.sub(2.1))).mul(step(0.01, decor.x))
+          const picture = hit.x.sub(decor.w.mul(size.x)).abs().sub(0.36).max(hit.y.sub(1.55).abs().sub(0.26))
+          const hasPicture = step(0.01, decor.w)
+          const homeWall = mix(mix(vec3(1), vec3(0.12, 0.1, 0.09), fill(picture).mul(hasPicture)), vec3(0.55, 0.45, 0.35), fill(picture.add(0.04)).mul(hasPicture)).mul(
+            doorway.mul(-0.92).add(1),
+          )
+          // Side walls: wood panelling to 1.1 m in the café and lobby; the café's hung with gilt-framed mirrors
+          const mirror = hit.z.div(1.6).fract().sub(0.5).abs().mul(1.6).sub(0.36).max(hit.y.sub(1.95).abs().sub(0.46))
+          const gilt = fill(mirror).mul(cafe)
+          const sheen = smoothstep(0.3, 0, hit.y.sub(hit.z.mul(0.6)).fract().sub(0.5).abs()).mul(0.25).add(0.3)
+          const panelled = mix(vec3(1), vec3(0.45, 0.32, 0.22), step(hit.y, 1.1).mul(cafe.add(lobby)))
+          const mirrored = mix(mix(panelled, vec3(1.5, 1.2, 0.7), gilt), vec3(sheen), fill(mirror.add(0.05)).mul(cafe))
+          // and lit between them by sconces, each a bright shade over a wash up the wall
+          const toSconce = vec2(hit.z.div(1.6).add(0.5).fract().sub(0.5).mul(1.6), hit.y.sub(2.15))
+          const sconce = exp(toSconce.dot(toSconce).mul(-90)).mul(6).add(exp(toSconce.x.pow2().mul(-6).add(toSconce.y.sub(0.25).pow2().mul(-3))).mul(0.5)).mul(cafe)
+          const sideWall = mirrored.add(sconce)
+          const backWall = mix(cafeWall, vec3(1.6), shelves).mul(cafe).add(lobbyWall.mul(lobby)).add(homeWall.mul(home)).add(shop)
+          const pendant = (x) => exp(hit.x.sub(width.mul(x)).pow2().add(hit.z.sub(depth.mul(0.35)).pow2()).mul(-8))
+          const pendants = pendant(0.5).add(pendant(1)).add(pendant(1.5)).mul(4).mul(hung)
+          const r2 = hit.x.sub(half).pow2().add(hit.z.sub(depth.mul(0.5)).pow2())
+          const ceilingGlow = exp(r2.mul(-4)).mul(0.8).add(0.6).add(pendants)
+          const wood = vec3(0.35, 0.22, 0.12).mul(0.18)
+          const walls = tint.rgb.mul(backWall.mul(back).mul(0.5).add(sideWall.mul(side).mul(0.4))).add(wood.mul(bottom)).mul(pool(hit))
+          const lit = walls.add(ceilingGlow.mul(top)).mul(corners)
+          // Goods in bright packaging on shelves 0.42 m apart, the shelves' lips catching the light, on a backing of the
+          // wall's colour
+          const stock = (u, y, salt) => {
+            const pitch = 0.42 // m between shelves
+            const row = y.sub(0.15).div(pitch)
+            const column = u.div(0.11)
+            const seed = rand(column.floor().add(row.floor().mul(53)).add(salt))
+            const above = row.fract().mul(pitch)
+            const item = fill(above.sub(seed.mul(0.12).add(0.14)).max(column.fract().sub(0.5).abs().sub(0.42).mul(0.11)))
+            const packaging = mix(mix(vec3(1, 0.3, 0.18), vec3(1, 0.85, 0.35), step(0.35, seed)), mix(vec3(0.35, 0.75, 0.4), vec3(0.9), step(0.85, seed)), step(0.6, seed))
+            const lip = fill(above.sub(0.03))
+            const detailed = mix(mix(tint.rgb.mul(0.15), packaging.mul(0.8), item), vec3(0.75), lip)
+            // Seen along the shelf, the columns blur into runs of one kind of goods, and the runs into the goods' muted
+            // mean; further off, the rows blur into their mean.
+            const run = u.div(0.33)
+            const runSeed = rand(run.floor().add(row.floor().mul(17)).add(salt.mul(0.37)))
+            const runGoods = mix(mix(vec3(0.75, 0.3, 0.18), vec3(0.75, 0.62, 0.3), step(0.4, runSeed)), vec3(0.32, 0.58, 0.34), step(0.75, runSeed))
+            const runs = smoothstep(0.4, 0.15, fwidth(run))
+            const goods = mix(vec3(0.6, 0.47, 0.3), runGoods, runs.mul(0.55))
+            const banded = mix(mix(tint.rgb.mul(0.15), goods, fill(above.sub(runSeed.sub(0.5).mul(runs).mul(0.1).add(0.2)))), vec3(0.55), lip)
+            const columns = smoothstep(0.4, 0.15, fwidth(column))
+            const rows = smoothstep(0.3, 0.1, fwidth(row))
+            return mix(mix(vec3(0.39, 0.33, 0.25), banded, rows), detailed, columns.mul(rows))
+          }
+          const spread = (at) => exp(at.sub(bulb).dot(at.sub(bulb)).mul(-0.15)).mul(0.9).add(0.45)
+          // Shops: shelved walls to 2 m under a painted frieze, a chequered floor and rows of tube fittings, lit evenly
+          const shelved = step(hit.y, 2).mul(back.add(side))
+          const shopWall = mix(tint.rgb.mul(0.3), stock(mix(hit.x, hit.z, side), hit.y, pane.x), shelved)
+          const tile = hit.xz.div(0.4)
+          const chequer = tile.x.floor().add(tile.y.floor()).mul(0.5).fract().mul(2)
+          const tiles = mix(float(0.5), mix(float(0.6), 0.38, chequer), smoothstep(0.35, 0.15, fwidth(tile.x).add(fwidth(tile.y))))
+          const fittings = fill(hit.x.div(1.6).fract().sub(0.5).abs().mul(1.6).sub(0.06).max(hit.z.div(1.8).fract().sub(0.5).abs().mul(1.8).sub(0.62))).mul(top)
+          const even = shopWall.mul(back.add(side.mul(0.85))).add(tint.rgb.mul(top.mul(0.45))).add(vec3(tiles).mul(bottom.mul(0.6))).mul(spread(hit)).add(fittings.mul(5))
+          const faces = light.mul(mix(lit, even, shop))
+
+          // A shop's gondolas: shelving down its depth every 2 m, 1.6 m tall, from 2.2 m behind the glass to 1 m short of
+          // the back wall. The ray meets the next two it crosses; the first that it meets within its span shows.
+          const ahead = step(0, d.x).mul(2).sub(1)
+          const gondola = (k) => {
+            const x = p.x.div(2).floor().add(step(0, d.x)).add(ahead.mul(k)).mul(2)
+            const t = x.sub(p.x).div(d.x.abs().max(1e-5).mul(ahead))
+            const at = p.add(d.mul(t)).toVar()
+            const within = step(t, tHit).mul(step(2.2, at.z)).mul(step(at.z, depth.sub(1))).mul(step(at.y, 1.6)).mul(step(0.5, x)).mul(step(x, size.x.sub(0.5)))
+            return { x, at, within }
+          }
+          const [first, second] = [gondola(0), gondola(1)]
+          const onGondola = first.within.max(second.within).mul(shop)
+          const atGondola = mix(second.at, first.at, first.within)
+          const gondolaFace = light.mul(stock(atGondola.z, atGondola.y, mix(second.x, first.x, first.within).add(pane.x))).mul(spread(atGondola)).mul(0.8)
+
+          // The furniture card, in front of whatever face the ray reaches: dark, its top catching the light. A shop's
+          // is shelving: rows of goods in bright packaging.
+          const { at: atCard, front: cardFront } = plane(furniture.x)
+          const onCard = cardFront
+            .mul(step(furniture.y.mul(size.x), atCard.x))
+            .mul(step(atCard.x, furniture.z.mul(size.x)))
+            .mul(step(atCard.y, furniture.w))
+            .mul(step(0.01, furniture.w))
+          const cardTop = smoothstep(furniture.w.sub(0.07), furniture.w.sub(0.01), atCard.y)
+          const card = light.mul(mix(vec3(0.3, 0.22, 0.16).mul(pool(atCard)), stock(atCard.x, atCard.y, pane.x.mul(1.7)), shop)).mul(cardTop.mul(0.75).add(0.25))
+
+          // The pendants' shades, in a plane a third of the way in: dark domes glowing at the rim, seen from below
+          const { at: atShade, front: shadeFront } = plane(depth.mul(0.35))
+          const rim = ceiling.sub(0.7)
+          const dome = (share) => vec2(atShade.x.sub(width.mul(share)), atShade.y.sub(rim)).length().sub(0.2).max(rim.sub(atShade.y))
+          const shade = fill(dome(0.5).min(dome(1)).min(dome(1.5))).mul(shadeFront).mul(hung)
+          const shadeColor = light.mul(mix(float(0.12), 6, smoothstep(rim.add(0.1), rim, atShade.y)))
+
+          // Café: bistro tables 1.8 m apart, 1.4 m in, a chair each side and diners at some, dark against the bar
+          const { at: atTable, front: tableFront } = plane(float(1.4))
+          const along = pane.x.sub(width.mul(0.5)).add(atTable.x).div(1.8)
+          const x = along.fract().sub(0.5).mul(1.8)
+          const y = atTable.y
+          const diners = rand(along.floor().add(0.37))
+          const rect = (cx, cy, hx, hy) => x.sub(cx).abs().sub(hx).max(y.sub(cy).abs().sub(hy))
+          // The distance to a segment of `radius`, and a smooth union
+          const segment = (ax, ay, bx, by, radius) => {
+            const toA = vec2(x.sub(ax), y.sub(ay))
+            const ab = vec2(bx - ax, by - ay)
+            const h = toA.dot(ab).div((bx - ax) ** 2 + (by - ay) ** 2 + 1e-6).clamp()
+            return toA.sub(ab.mul(h)).length().sub(radius)
+          }
+          const smoothUnion = (a, b, k) => {
+            const h = float(k).sub(a.sub(b).abs()).max(0).div(k)
+            return a.min(b).sub(h.mul(h).mul(k / 4))
+          }
+          // A chair at cx, its back on the side s away from the table, and a diner seated on one
+          const chair = (cx, s) => rect(cx, 0.46, 0.19, 0.02).min(rect(cx - s * 0.15, 0.23, 0.012, 0.23)).min(rect(cx + s * 0.16, 0.45, 0.014, 0.45)).min(rect(cx + s * 0.1, 0.88, 0.08, 0.025))
+          const diner = (cx, s) => {
+            const torso = smoothUnion(segment(cx + s * 0.04, 0.62, cx, 0.98, 0.16), segment(cx - 0.1, 1.08, cx + 0.1, 1.08, 0.09), 0.08)
+            const head = smoothUnion(segment(cx - s * 0.01, 1.12, cx - s * 0.03, 1.24, 0.045), segment(cx - s * 0.04, 1.33, cx - s * 0.04, 1.36, 0.1), 0.04)
+            const arm = segment(cx - s * 0.06, 1.04, cx - s * 0.26, 0.83, 0.05).min(segment(cx - s * 0.26, 0.83, cx - s * 0.5, 0.79, 0.045))
+            const legs = segment(cx, 0.52, cx - s * 0.36, 0.54, 0.075).min(segment(cx - s * 0.36, 0.53, cx - s * 0.38, 0.05, 0.055))
+            return smoothUnion(torso, head, 0.03).min(arm).min(legs)
+          }
+          const setting = rect(0, 0.74, 0.32, 0.02).min(rect(0, 0.37, 0.025, 0.37)).min(rect(0, 0.02, 0.2, 0.02)).min(chair(-0.62, -1)).min(chair(0.62, 1))
+          const seated = diner(-0.62, -1).add(step(0.55, diners).mul(10)).min(diner(0.62, 1).add(step(0.4, rand(diners)).oneMinus().mul(10)))
+          const silhouette = fill(setting.min(seated)).mul(tableFront).mul(cafe).mul(smoothstep(0.05, 0.02, fwidth(x)))
+
+          const radiance = mix(mix(mix(mix(faces, gondolaFace, onGondola), card, onCard), shadeColor, shade), light.mul(0.03), silhouette).add(tint.rgb.mul(0.015))
+
+          // Curtains at a room's sides, lit through from behind, folded
+          const fromSide = onPane.x.min(width.sub(onPane.x))
+          const curtain = fill(fromSide.sub(decor.y.mul(width))).mul(step(0.01, decor.y)).mul(home)
+          const folds = sin(onPane.x.mul((2 * Math.PI) / 0.16)).mul(smoothstep(0.04, 0.016, fwidth(onPane.x))).mul(0.3).add(0.7)
+          const fabric = mix(mix(vec3(0.85, 0.75, 0.6), vec3(0.6, 0.12, 0.08), step(0.5, decor.z)), mix(vec3(0.42, 0.45, 0.22), vec3(0.32, 0.4, 0.55), step(2.5, decor.z)), step(1.5, decor.z))
+          const drape = fabric.mul(light.mul(0.55).add(0.006)).mul(folds)
+          // A blind over the top of the pane
+          const blindEdge = onPane.y.div(height).sub(tint.w.oneMinus())
+          const blind = smoothstep(fwidth(blindEdge).negate(), fwidth(blindEdge), blindEdge).mul(step(0.001, tint.w))
+          const sheet = vec3(1, 0.93, 0.8).mul(light.mul(0.45).add(0.01))
+          // The reveal and the frame shade the glass's edges
+          const reveal = smoothstep(-0.02, 0.15, edge).mul(0.4).add(0.6)
+          const fresnel = float(1).sub(V.dot(N).abs()).pow(5).mul(0.96).add(0.04)
+          return mix(mix(radiance, drape, curtain), sheet, blind).mul(fresnel.oneMinus()).mul(reveal)
+        })()
+
+        return new THREE.MeshStandardNodeMaterial({
+          name: 'window glass',
+          colorNode: frameColor.mul(frame),
+          roughnessNode: mix(float(0.04), 0.4, frame),
+          metalnessNode: float(0),
+          emissiveNode: interior.mul(frame.oneMinus()).mul(windows),
+        })
+      }
+
+      function createBuildings({ brick, plaster, cement, planks, windows, neon, lampLevel }) {
+        const batches = {
+          brick: new Batch({ tint: [1, 1, 1, 0] }),
+          stucco: new Batch({ tint: [1, 1, 1] }),
+          stone: new Batch(),
+          paint: new Batch({ paint: [0, 0, 0, 0], leaf: [0, 0, 0, 0] }),
+          glass: new Batch({ pane: [0, 0, 1, 1], room: [4, 2.8, SILL, 0], light: [0, 0, 0], tint: [0.7, 0.7, 0.7, 0], furniture: [0, 0, 0, 0], frame: [0, 0, 0, 0] }),
+          signs: new Batch({ signColor: [0, 0, 0, 0], board: [0, 0, 0] }),
+          iron: new Batch(),
+          lanterns: new Batch(),
+        }
+        const signs = []
+        const built = BUILDINGS.map((building) => ({ building, ...facade(building, batches, signs) }))
+        partyWalls(built, batches)
+        skyline(built, batches)
+
+        // The sign boards, 5 mm proud of their fascias and painted as them. signColor: colour × level, and which uniform
+        // scales it (a: 0 windows, 1 neon): CAFFÈ is the café's lit lettering, ALIMENTARI gilt letters in a trough light's
+        // wash, HOTEL a neon.
+        const hotel = new THREE.Color(1, 0.1, 0.22)
+        const signColors = {
+          CAFFÈ: [...kelvin(3000).multiplyScalar(3).toArray(), 0],
+          HOTEL: [...hotel.multiplyScalar(6 / luminanceOf(hotel)).toArray(), 1],
+          ALIMENTARI: [...kelvin(3400).multiplyScalar(1.4).toArray(), 0],
+        }
+        for (const { frame, u, v, w, text, board } of signs) {
+          const { size, uv: [s0, t0, s1, t1] } = SIGN_REGIONS[text]
+          const [hw, hh] = [size[0] / 2, size[1] / 2]
+          batches.signs.quad(
+            [at(frame, u - hw, v - hh, w), at(frame, u + hw, v - hh, w), at(frame, u + hw, v + hh, w), at(frame, u - hw, v + hh, w)],
+            frame.W,
+            { signColor: signColors[text], board },
+            [
+              [s0, t0],
+              [s1, t0],
+              [s1, t1],
+              [s0, t1],
+            ],
+          )
+        }
+
+        for (const { x, z } of LANTERNS) lamp(batches.iron, batches.lanterns, x, z)
+
+        // Brick: raw, or painted over the bricks' relief with the mortar a shade darker
+        const brickTint = attribute('tint', 'vec4')
+        // 1.1 m a tile: 14 courses of 7.7 cm
+        const brickMaterial = facadeMaterial('brick', brick, 1.1, {
+          color: (c) => mix(c.mul(brickTint.rgb), brickTint.rgb.mul(luminance(c).mul(0.6).add(0.78)), brickTint.a),
+          roughness: (r) => mix(r, r.mul(0.3).add(0.6), brickTint.a),
+        })
+        const stuccoMaterial = facadeMaterial('stucco', plaster, 2, {
+          color: (c) => attribute('tint', 'vec3').mul(luminance(c).mul(1.6)),
+          ao: (a) => a.mul(0.5).add(0.5),
+        })
+        const stoneMaterial = facadeMaterial('stone', cement, 2, { color: (c) => c.mul(0.85) })
+        // Paint: its colour over the planks' grain and wear. Shutters: galvanised slats, their bands fading before they
+        // alias.
+        const paintValues = attribute('paint', 'vec4')
+        const slatPhase = positionWorld.y.mul((2 * Math.PI) / 0.1)
+        const slats = sin(slatPhase).mul(smoothstep(0.02, 0.05, fwidth(positionWorld.y)).oneMinus())
+        // w: 0 plain, 0.5 painted louvres, 1 galvanised shutter
+        const shutter = step(0.25, paintValues.w)
+        const galvanised = step(0.75, paintValues.w)
+        // A louvred leaf: stiles and rails framing two panels of blades, each blade's top catching the sky above the
+        // shadow of the one over it; their average where the blades would shrink under two pixels
+        const leaf = attribute('leaf', 'vec4')
+        const onLeaf = uv()
+        const BLADE_PITCH = 0.065 // m
+        const leafPixel = fwidth(onLeaf.y) // m a pixel spans down the leaf
+        const rails = onLeaf.y.sub(leaf.z).sub(0.12).min(leaf.w.sub(onLeaf.y).sub(0.08)).min(onLeaf.y.sub(mix(leaf.z, leaf.w, 0.45)).abs().sub(0.04))
+        const panels = onLeaf.x.sub(leaf.x).min(leaf.y.sub(onLeaf.x)).sub(0.065).min(rails) // positive inside them
+        const framed = step(0.001, leaf.y.sub(leaf.x))
+        const louvred = coverage(panels.negate(), fwidth(panels)).mul(framed)
+        const groove = coverage(panels.abs().sub(0.01), fwidth(panels)).mul(framed)
+        const blade = smoothstep(0.08, 0.8, onLeaf.y.div(BLADE_PITCH).fract())
+        const blades = mix(float(0.9), blade.mul(1.1).add(0.3), smoothstep(0.04, 0.02, leafPixel))
+        const leafShade = mix(float(1.3), blades, louvred).mul(groove.mul(-0.6).add(1))
+        // Each blade's slope through the normal, its face turned up to the sky and smoother than the lip under it, which
+        // turns down to the street; flat where the blades would shrink under a pixel and a half
+        const bladeRelief = smoothstep(0.045, 0.03, leafPixel).mul(louvred).mul(step(normalWorldGeometry.y.abs(), 0.5))
+        const bladeTilt = mix(float(-0.7), 0.9, blade).mul(bladeRelief)
+        const skyward = cameraViewMatrix.mul(vec4(0, 1, 0, 0)).xyz // world up, in view space with normalMap's normal
+        // Galvanised slats 0.55 ± 0.08; a louvred leaf's stiles 0.45 and blades 0.6, or 0.7 at each lip to 0.4 on its
+        // face
+        const slatRoughness = slats.mul(0.08).add(0.55)
+        const louvreRoughness = mix(float(0.45), mix(float(0.6), mix(0.7, 0.4, blade), bladeRelief), louvred)
+        const paintMaterial = facadeMaterial('paint', planks, 2, {
+          color: (c) => {
+            const grain = smoothstep(0.004, 0.05, luminance(c))
+            const painted = paintValues.rgb.mul(grain.mul(0.6).add(0.7))
+            const slatted = paintValues.rgb.mul(mix(slats.mul(0.25).add(1), leafShade, framed)).mul(grain.mul(0.3).add(0.85))
+            return mix(painted, slatted, shutter)
+          },
+          roughness: (r) => mix(r.mul(0.7), mix(slatRoughness, louvreRoughness, framed), shutter),
+          metalness: galvanised.mul(0.5),
+          normal: (n) => n.add(skyward.mul(bladeTilt)).normalize(),
+        })
+        const atlas = signAtlas()
+        const signTexel = texture(atlas, uv())
+        const signColor = attribute('signColor', 'vec4')
+        const signMaterial = new THREE.MeshStandardNodeMaterial({ name: 'signs', roughness: 0.35 })
+        signMaterial.colorNode = attribute('board', 'vec3')
+        signMaterial.emissiveNode = signColor.rgb.mul(signTexel.r.add(signTexel.g.mul(0.05))).mul(mix(windows, neon, signColor.a))
+        const ironMaterial = new THREE.MeshStandardNodeMaterial({ name: 'lamp iron', color: new THREE.Color(0.03, 0.03, 0.03), roughness: 0.35, metalness: 0.6 })
+        const lanternMaterial = new THREE.MeshStandardNodeMaterial({ name: 'lanterns', color: 0x000000, roughness: 0.25 })
+        lanternMaterial.emissiveNode = vec3(...SODIUM.clone().multiplyScalar(12 / luminanceOf(SODIUM)).toArray()).mul(lampLevel)
+
+        const group = new THREE.Group()
+        group.name = 'buildings'
+        for (const [name, batch, material, shadows] of [
+          ['brick', batches.brick, brickMaterial, true],
+          ['stucco', batches.stucco, stuccoMaterial, true],
+          ['stone', batches.stone, stoneMaterial, true],
+          ['paint', batches.paint, paintMaterial, true],
+          ['window glass', batches.glass, windowMaterial(windows), false],
+          ['signs', batches.signs, signMaterial, false],
+          ['lamp iron', batches.iron, ironMaterial, false],
+          ['lanterns', batches.lanterns, lanternMaterial, false],
+        ]) {
+          const mesh = new THREE.Mesh(batch.geometry(), material)
+          mesh.name = name
+          mesh.castShadow = shadows
+          mesh.receiveShadow = true
+          group.add(mesh)
+        }
+        return group
+      }
+      const buildings = createBuildings({ brick, plaster, cement, planks, windows, neon, lampLevel })
+      scene.add(buildings)
+      for (const group of [street, buildings]) {
+        group.traverse((object) => {
+          if (object.material) object.material.contextNode = streetAmbient
+        })
+      }
+
+      // ---- The camera: two framings blended by the canvas's aspect, a low wide lens with a lens shift ----
+
+      // Each puts the orbit's target at `shift` across the frame (NDC x) with a fov: the wide one (aspect
+      // 1.3 and up) at eye height with the car on the right third and the vanishing point on the left third, the tall
+      // one (0.8 and below) from further back, the car across the lower third under the hero facade.
+      const WIDE = { position: new THREE.Vector3(5.759, 1.599, 3.214), target: new THREE.Vector3(-0.3, 0.95, -0.1), shift: 0.22 } // fov: params.fov
+      const TALL = { position: new THREE.Vector3(6.4, 0.8, 5.4), target: new THREE.Vector3(-0.4, 2.4, -0.8), fov: 72, shift: 0 }
+      const camera = new THREE.PerspectiveCamera(50, 1, 0.1, 150)
+      camera.aspect = window.innerWidth / window.innerHeight
+      const blend = () => THREE.MathUtils.clamp((WIDE_ASPECT - camera.aspect) / (WIDE_ASPECT - TALL_ASPECT), 0, 1)
+
+      // The fov, then the shift through filmOffset: a skew of the projection, which TAAU's jitter composes with and SSR
+      // reads (XeGTAO's kernel ignores it: a slight bias).
+      function setLens() {
+        const t = blend()
+        camera.fov = THREE.MathUtils.lerp(params.fov, TALL.fov, t)
+        const halfHeight = Math.tan(THREE.MathUtils.degToRad(camera.fov) / 2)
+        camera.filmOffset = -THREE.MathUtils.lerp(WIDE.shift, TALL.shift, t) * camera.getFilmWidth() * halfHeight * camera.aspect
+        camera.updateProjectionMatrix()
+      }
+
+      // Right-drag pans. Limited vertically only: from 20° above the horizon to 15° below it, and never under MIN_HEIGHT.
+      const controls = new OrbitControls(camera, renderer.domElement)
+      controls.enableDamping = true
+      controls.minPolarAngle = THREE.MathUtils.degToRad(70)
+      const MAX_POLAR = THREE.MathUtils.degToRad(105)
+      controls.maxPolarAngle = MAX_POLAR
+      const MIN_HEIGHT = 0.25 // m: the camera's lowest
+      // The polar limit that keeps the camera at MIN_HEIGHT or above at its distance: the floor keeps the orbit's radius
+      const floorPolarAngle = () => Math.min(MAX_POLAR, Math.acos(THREE.MathUtils.clamp((MIN_HEIGHT - controls.target.y) / controls.getDistance(), -1, 1)))
+      // A pan stops at the floor: the target, and the camera with it, rise back to MIN_HEIGHT.
+      function updateControls() {
+        controls.maxPolarAngle = floorPolarAngle()
+        controls.update()
+        const lift = MIN_HEIGHT - controls.target.y
+        if (lift > 0) {
+          controls.target.y += lift
+          camera.position.y += lift
+        }
+      }
+
+      let touched = false // the preset follows resizes until the controls are first used
+      function applyPreset() {
+        const t = blend()
+        camera.position.lerpVectors(WIDE.position, TALL.position, t)
+        controls.target.lerpVectors(WIDE.target, TALL.target, t)
+        setLens()
+        controls.update()
+      }
+      applyPreset()
+
+      // ---- The environment, rendering/environment-lighting's ----
+
+      // The street without the car, seen from above where it's parked, as a PMREM for the specular (captured twice,
+      // so the second sees the street lit by the first) and as irradiance probes on its axis for the car's diffuse.
+      // The road is dry under the car, so the car's absence leaves no mirror of it. The captures render the key's
+      // shadow map without the car, then flag it to render again with it on the next frame.
+      const probe = { near: 0.1, far: 120, size: 512, position: new THREE.Vector3(0, 1, 0) }
+      const generator = new THREE.PMREMGenerator(renderer)
+      const probes = new IrradianceProbeColumn([0.3, 0.6, 0.9], { near: probe.near, far: probe.far })
+      probes.name = 'irradiance probes'
+      scene.add(probes)
+      let environment = null
+      function relight() {
+        car.visible = false
+        key.shadow.needsUpdate = true
+        for (let i = 0; i < 2; i++) {
+          environment = generator.fromScene(scene, 0, probe.near, probe.far, { ...probe, renderTarget: environment })
+          scene.environment = environment.texture
+        }
+        probes.update(renderer, scene)
+        car.visible = true
+        key.shadow.needsUpdate = true
+      }
+
+      await loading.stage('Lighting the street…')
+      relight()
+      for (const material of carMaterials) {
+        material.contextNode = probes.irradianceContext
+        material.needsUpdate = true
+      }
+      scene.environmentIntensity = params.environment
+
+      // ---- Ambient occlusion, rendering/ambient-occlusion's: XeGTAO on an opaque prepass, darkening the ambient light ----
+
+      const prePass = pass(scene, camera, { samples: 0 })
+      prePass.transparent = false
+      prePass.contextNode = context({ getAO: null })
+      prePass.setMRT(mrt({ output: packNormalToRGB(normalViewGeometry) }))
+      prePass.getTexture('output').type = THREE.UnsignedByteType
+      const prePassNormal = sample((uv) => unpackRGBToNormal(prePass.getTextureNode().sample(uv)))
+      const ambientOcclusion = xeGTAO(prePass.getTextureNode('depth'), camera, {
+        normalNode: prePassNormal,
+        radius: params.aoRadius,
+        intensity: params.aoIntensity,
+        fadeStart: 25, // m: gone by the far end of the street, where its kernel would be under a pixel
+        fadeEnd: 50,
+      })
+      const ambientOcclusionNode = ambientOcclusion.getMaterialAONode()
+
+      // ---- Screen-space reflections, resolved by TAAU ----
+
+      // The specular occlusion three applies for each material's AO (its aoNode, times the XeGTAO the scene pass hands
+      // the opaque ones), so the composite replaces only the environment reflection the material kept.
+      const specularOcclusion = Fn((builder) => {
+        const { material } = builder
+        const occlusion = material.transparent === true ? null : ambientOcclusionNode
+        const ao = material.aoNode && occlusion ? material.aoNode.mul(occlusion) : (material.aoNode ?? occlusion)
+        if (!ao) return float(1)
+        const dotNV = normalView.dot(positionViewDirection).clamp()
+        return ao.sub(dotNV.add(ao).pow(roughness.mul(-16).oneMinus().negate().exp2()).oneMinus()).clamp()
+      })()
+
+      // The colour capped at 64: a point light's GGX peak on a puddle or the paint, about 1 / (π·r⁴), would overflow
+      // half float to Inf, which the pyramid, the blur and TAAU would spread.
       const scenePass = pass(scene, camera, { samples: 0 })
-      scenePass.setMRT(mrt({ output, velocity, ...ssrGBuffer() }))
+      scenePass.contextNode = builtinAOContext(ambientOcclusionNode)
+      scenePass.setMRT(mrt({ output: output.min(64), velocity, ...ssrGBuffer(), specularOcclusion })) // R8 last: 31 of the 32 bytes a sample
       const velocityTexture = scenePass.getTexture('velocity')
       velocityTexture.type = THREE.HalfFloatType // RG16F
       velocityTexture.format = THREE.RGFormat
+      const occlusionTexture = scenePass.getTexture('specularOcclusion')
+      occlusionTexture.type = THREE.UnsignedByteType // R8
+      occlusionTexture.format = THREE.RedFormat
       const sceneColor = scenePass.getTextureNode()
       const sceneDepth = scenePass.getTextureNode('depth')
       const sceneVelocity = scenePass.getTextureNode('velocity')
 
-      // Fades to the environment from roughness 0.35 to 0.6 (0.2 to 0.4 by default), so the floor and plinth reflect.
-      const reflections = ssr(sceneColor, scenePass, { roughnessFadeStart: 0.35, roughnessCutoff: 0.6 })
-      const composite = ssrComposite(sceneColor, reflections, scene.environment, {
-        environmentIntensity: () => scene.environmentIntensity,
-        environmentRotation: scene.environmentRotation,
+      const environmentIntensity = uniform(params.environment)
+      const solid = (object) => carMeshes.has(object)
+      const reflections = ssr(sceneColor, scenePass, {
+        // The wet film (0.18) is traced, blurred and smeared into streaks; damp asphalt (0.48) is left to the environment.
+        roughnessFadeStart: 0.3,
+        roughnessCutoff: 0.45,
+        thickness: 0.15, // the lamp posts are solid; depth steps are about 2.4 cm at 50 m
+        maxDistance: Infinity, // the street is closed: rays end on a building or the sky
+        guardProbes: 3,
+        // The car alone is solid: with the buildings in, the space between the car and the facade behind it would be.
+        backFaces: params.backFaces && solid,
+        // Puddles, the glass and the paint, at roughness 0 (0.045 after three's clamp), stay mirrors; the wet film blurs
+        // across the receiver, stretched down the road at grazing angles into streaks up to 3.58:1.
+        // Two pyramid levels under the cone of three's floor, 0.045, whose blur would soften HOTEL and the lanterns in
+        // the far puddles: the cone of roughness ≈ 0.022
+        lodBias: -2,
+        smear: 1.5,
+        smearTaps: 8,
       })
 
-      // Both resolve through TRAA, so the switch changes only the reflections.
-      const reflected = traa(
-        rtt(composite, null, null, { type: THREE.HalfFloatType }),
-        sceneDepth,
-        sceneVelocity,
-        camera,
-      )
-      const plain = traa(sceneColor, sceneDepth, sceneVelocity, camera)
+      // The composite, ssrComposite()'s, with the environment box-projected: as rendered, the probe's view of the
+      // street lands on every receiver wherever it stands. So the rendered environment specular F·L_env out, the
+      // street's box projection F·L_box in, and Δ = c·(L_ssr − L_box) on top. Where SSR misses, the box projection
+      // stays: outdoors it holds the sky. Both are occluded as the environment's is, which keeps the road dark under
+      // the car.
+      const occluded = scenePass.getTextureNode('specularOcclusion').r
+      const specular = scenePass.getTextureNode('ssrSpecular') // sqrt(F) and roughness
+      const fresnel = specular.rgb.mul(specular.rgb)
+      // The street between the facades: the skyline and the party walls stand outside it, where the projection only
+      // approximates.
+      const streetBox = new THREE.Box3(new THREE.Vector3(STREET_X[0], -0.5, FAR_FACADE_Z), new THREE.Vector3(STREET_X[1], 60, NEAR_FACADE_Z))
+      const projected = { environmentRotation: scene.environmentRotation, environmentBox: streetBox, environmentPosition: probe.position }
+      const occludedIntensity = occluded.mul(environmentIntensity)
+      const renderedSpecular = ssrEnvironmentSpecular(reflections, scene.environment, {
+        environmentIntensity: occludedIntensity,
+        environmentRotation: scene.environmentRotation,
+      }).rgb
+      const boxSpecular = ssrEnvironmentSpecular(reflections, scene.environment, { environmentIntensity: occludedIntensity, ...projected }).rgb
+      const delta = ssrReflectionDelta(reflections, scene.environment, { environmentIntensity, ...projected }).rgb
+      const boxed = sceneColor.rgb.sub(renderedSpecular).add(boxSpecular)
+      const withSSR = vec4(boxed.add(fresnel.mul(delta).mul(occluded)).max(0), 1)
+      // The box-projected environment alone, from the G-buffer: it runs none of SSR's passes.
+      const withoutSSR = vec4(boxed.max(0), 1)
 
-      const params = { reflections: true }
+      // Either resolves through TAAU, so the switch shows what SSR adds; a new TAAU each time, as it reads one input for
+      // good. Nothing reads their depth.
+      const reflected = rtt(withSSR, null, null, { type: THREE.HalfFloatType, depthBuffer: false })
+      const unreflected = rtt(withoutSSR, null, null, { type: THREE.HalfFloatType, depthBuffer: false })
+
+      // ---- Post: bloom on TAAU's output, a vignette, a grade, Neutral, grain ----
+
+      // Halation: the wide mips tinted warm, so the lanterns and neon glow red-orange at their edges.
+      const BLOOM = {
+        strength: params.bloomStrength,
+        radius: 0.55,
+        threshold: params.bloomThreshold,
+        smoothWidth: 1.5,
+        bloomTintColors: [
+          [1, 1, 1],
+          [1, 1, 1],
+          [1, 0.92, 0.85],
+          [1, 0.86, 0.76],
+          [1, 0.8, 0.7],
+        ].map((rgb) => new THREE.Vector3(...rgb)),
+      }
+      const vignette = uniform(params.vignette)
+      const grade = uniform(params.grade)
+      const saturation = uniform(params.saturation)
+      const grain = uniform(params.grain)
+      // In linear: teal shadows, amber highlights and a little saturation; then Neutral; then grain in display space,
+      // heavier in the shadows, which also dithers the dark sky.
+      const finish = (resolvedColor, glow) => {
+        const centred = screenUV.sub(0.5)
+        const lens = resolvedColor.rgb.add(glow.rgb).mul(centred.dot(centred).mul(vignette).oneMinus())
+        const level = luminance(lens)
+        // Warm, saturated colours, the paint and the lamp-lit stone, keep their hue: the teal goes to the rest.
+        const warm = smoothstep(0.4, 0.9, lens.r.sub(lens.g.max(lens.b)).div(lens.r.max(1e-4)))
+        const shadows = smoothstep(0.02, 0.5, level).oneMinus().mul(grade).mul(warm.oneMinus())
+        const highlights = smoothstep(0.5, 4, level).mul(grade)
+        const graded = lens.mul(mix(vec3(1), vec3(0.86, 0.98, 1.16), shadows)).mul(mix(vec3(1), vec3(1.06, 1, 0.9), highlights)).add(vec3(0, 0.0015, 0.005).mul(shadows))
+        const display = renderOutput(vec4(mix(vec3(luminance(graded)), graded, saturation).max(0), 1)).rgb
+        const pixel = uvec2(screenCoordinate)
+        const noise = hash(pixel.x.add(pixel.y.mul(uint(4096))).add(frameId.mul(uint(7919)))).sub(0.5)
+        return vec4(display.add(noise.mul(grain).mul(luminance(display).oneMinus().mul(0.5).add(0.5))), 1)
+      }
+
       const pipeline = new THREE.RenderPipeline(renderer)
+      pipeline.outputColorTransform = false
+      let resolved = null
+      let bloomNode = null
       function setOutput() {
-        // The frames without the node leave its history stale.
+        // Back in the output graph after frames without it, or rebuilt, the reflections' history is stale.
         if (params.reflections) reflections.resetHistory()
-        pipeline.outputNode = params.reflections ? reflected : plain
+        resolved?.dispose()
+        // Depth steps from 1.5% (a window's reveal, a sill, the curb) count as edges and keep their history, which TAAU's
+        // 2% depth test would drop every frame.
+        resolved = taau(params.reflections ? reflected : unreflected, sceneDepth, sceneVelocity, camera, { edgeDetectTolerance: 0.015 })
+        const resolvedColor = resolved.getTextureNode()
+        bloomNode ??= bloom(resolvedColor, BLOOM)
+        bloomNode.inputNode = resolvedColor
+        pipeline.outputNode = finish(resolvedColor, bloomNode)
         pipeline.needsUpdate = true
       }
       setOutput()
 
-      const gui = new GUI({ title: 'Screen-space reflections' })
-      if (window.innerWidth < 600) gui.close()
-      gui.add(params, 'reflections').onChange(setOutput)
-      gui.add(floor.material, 'roughness', 0, 0.8, 0.01).name('floor roughness')
-      gui.add(reflections.roughnessCutoff, 'value', 0, 1, 0.01).name('roughness cutoff')
-      gui.add(reflections, 'glossy')
+      // The scene pass, its prepass and the composite at renderPixelRatio, XeGTAO at half of it; TAAU upscales them to
+      // the output's pixel ratio. The bloom reads TAAU's output at half the scene's resolution too: a glow needs no more.
+      const sceneScale = () => Math.min(1, params.renderPixelRatio / renderer.getPixelRatio())
+      function setSampling() {
+        const scale = sceneScale()
+        for (const node of [scenePass, prePass, reflected, unreflected]) node.setResolutionScale(scale)
+        ambientOcclusion.resolutionScale = 0.5 * scale
+        bloomNode.resolutionScale = 0.5 * scale
+      }
+      setSampling()
+      // The canvas, the camera's aspect and the lens; the output's pixel ratio, and the scene's share of it: a move to
+      // another display changes the device's.
+      function resize() {
+        renderer.setPixelRatio(Math.min(window.devicePixelRatio, MAX_PIXEL_RATIO))
+        renderer.setSize(window.innerWidth, window.innerHeight)
+        camera.aspect = window.innerWidth / window.innerHeight
+        if (touched) setLens()
+        else applyPreset()
+        setSampling()
+      }
 
-      const timer = new THREE.Timer()
-      timer.connect(document)
-      renderer.setAnimationLoop((time) => {
-        timer.update(time)
-        shapes.rotation.y += timer.getDelta() * 0.2
-        controls.update()
+      // ---- GUI ----
+
+      const gui = new GUI({ title: 'Screen-space reflections' }).close()
+      gui.add(params, 'reflections').onChange(setOutput)
+      gui.add(params, 'exposure', 0.2, 3, 0.01).onChange((value) => (renderer.toneMappingExposure = value))
+      gui.add(params, 'paintRoughness', 0.045, 0.5, 0.005).name('paint roughness').onChange((value) => (carPaint.roughness = value))
+      const view = {
+        reset() {
+          // the orbit's leftover momentum would carry the camera off the preset
+          controls.enableDamping = false
+          controls.update()
+          controls.enableDamping = true
+          touched = false
+          applyPreset()
+        },
+      }
+      gui.add(view, 'reset').name('reset view')
+
+      // Those that change what the environment captured light the street again once let go, with a short hitch.
+      const lightFolder = gui.addFolder('Light')
+      lightFolder.add(params, 'sky', 0, 3, 0.01).onChange(setSky).onFinishChange(relight)
+      lightFolder.add(params, 'clouds', 0, 1, 0.01).onChange((value) => (clouds.value = value)).onFinishChange(relight)
+      lightFolder.add(params, 'fog', 0, 0.05, 0.001).onChange((value) => (scene.fog.density = value)).onFinishChange(relight)
+      lightFolder
+        .add(params, 'lamps', 0, 400, 1)
+        .name('street lamps (cd)')
+        .onChange((value) => {
+          key.intensity = value
+          carFill.intensity = value * LANTERN_SHARE
+          lampLevel.value = value / LAMP_CANDELA
+        })
+        .onFinishChange(relight)
+      lightFolder.add(params, 'windows', 0, 3, 0.01).onChange((value) => (windows.value = value)).onFinishChange(relight)
+      lightFolder.add(params, 'neon', 0, 3, 0.01).onChange((value) => (neon.value = value)).onFinishChange(relight)
+      lightFolder.add(params, 'environment', 0, 2, 0.01).name('environment light').onChange((value) => {
+        environmentIntensity.value = value
+        scene.environmentIntensity = value
+      })
+      const wet = gui.addFolder('Wet street')
+      wet.add(params, 'wetness', 0, 1, 0.01).onChange((value) => (wetness.value = value)).onFinishChange(relight)
+      wet.add(params, 'waterLevel', 0, 0.6, 0.01).name('water level').onChange((value) => (waterLevel.value = value)).onFinishChange(relight)
+      wet.add(params, 'wetRoughness', 0.05, 0.5, 0.01).name('wet roughness').onChange((value) => (wetRoughness.value = value))
+      wet.add(params, 'puddleRoughness', 0.045, 0.2, 0.005).name('puddle roughness').onChange((value) => (puddleRoughness.value = value))
+      const look = gui.addFolder('Look').close()
+      look.add(params, 'fov', 20, 80, 0.5).onChange(setLens)
+      look.add(params, 'bloomStrength', 0, 1, 0.01).name('bloom strength').onChange((value) => (bloomNode.strength = value))
+      look.add(params, 'bloomThreshold', 0, 5, 0.01).name('bloom threshold').onChange((value) => (bloomNode.threshold = value))
+      look.add(params, 'grade', 0, 1, 0.01).onChange((value) => (grade.value = value))
+      look.add(params, 'saturation', 0.5, 1.5, 0.01).onChange((value) => (saturation.value = value))
+      look.add(params, 'vignette', 0, 1.5, 0.01).onChange((value) => (vignette.value = value))
+      look.add(params, 'grain', 0, 0.08, 0.001).onChange((value) => (grain.value = value))
+      const occlusionFolder = gui.addFolder('Ambient occlusion').close()
+      occlusionFolder.add(params, 'aoRadius', 0.05, 2, 0.01).name('radius (m)').onChange((value) => (ambientOcclusion.radius = value))
+      occlusionFolder.add(params, 'aoIntensity', 0, 1, 0.01).name('intensity').onChange((value) => (ambientOcclusion.intensity = value))
+      // What the trace or the composite bakes in rebuilds the output; with reflections off, turning them on does.
+      const rebuild = () => params.reflections && setOutput()
+      const tracing = gui.addFolder('Tracing').close()
+      // rebuilds the trace and the composite
+      tracing.add(reflections, 'resolutionScale', [1, 0.5]).name('trace resolution').onChange(rebuild)
+      tracing.add(reflections.roughnessFadeStart, 'value', 0, 1, 0.01).name('roughness fade start')
+      tracing.add(reflections.roughnessCutoff, 'value', 0, 1, 0.01).name('roughness cutoff')
+      tracing.add(reflections.thickness, 'value', 0.01, 0.5, 0.01).name('thickness')
+      tracing.add(reflections.edgeFade, 'value', 0, 0.5, 0.01).name('edge fade')
+      tracing.add(reflections, 'glossy')
+      tracing.add(reflections.lodBias, 'value', -3, 1, 0.1).name('cone LOD bias')
+      tracing.add(params, 'backFaces').name('back faces').onChange((value) => {
+        reflections.backFaces = value && solid
+        if (reflections.resolutionScale !== 1) rebuild() // the half-resolution resolve reads them
+      })
+      // The roughness sets each reflection's blur; these shape it. A mirror, at roughness 0, stays sharp.
+      const blur = gui.addFolder('Blur').close()
+      blur.add(reflections.blurScale, 'value', 0, 4, 0.01).name('scale')
+      blur.add(reflections.blurShare, 'value', 0, 1, 0.01).name('receiver share')
+      blur.add(reflections, 'blurLevels', 2, 8, 1).name('levels')
+      blur.add(reflections.smear, 'value', 0, 4, 0.01).name('smear')
+      blur.add(reflections.smearTaps, 'value', 1, 8, 1).name('smear taps')
+      blur.add(reflections.smearMaxAspect, 'value', 1, 32, 0.1).name('max aspect')
+
+      window.addEventListener('resize', resize)
+      controls.addEventListener('start', () => (touched = true))
+
+      await loading.stage('Compiling shaders…')
+      renderer.setAnimationLoop(() => {
+        updateControls()
         pipeline.render()
         stats.update()
-        renderer.resolveTimestampsAsync('render')
+        if (renderer.backend.trackTimestamp) renderer.resolveTimestampsAsync('render')
       })
+      loading.done()
     </script>
   </body>
 </html>

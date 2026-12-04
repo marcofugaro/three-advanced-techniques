@@ -31,7 +31,7 @@ const DEMO_IMAGE_LINK = new RegExp(`^\\s*<a\\s+href="${RegExp.escape(LIVE)}[^"]*
 const GITHUB_PATH = /^https:\/\/github\.com\/marcofugaro\/three-advanced-techniques\/(?:tree|blob|raw)\/[^/]+\/?(.*)$/
 const PAGE_DIRS = ['examples', 'rendering', 'simulations']
 // The pages in examples/, in the gallery's order; any other follows alphabetically.
-const SHOWCASE_ORDER = ['worm-monster', 'discobulus-reaction-diffusion']
+const SHOWCASE_ORDER = ['worm-monster', 'discobulus-reaction-diffusion', 'neon-hallway']
 const UTILITIES = [
   {
     id: 'gpu-tier-detector',

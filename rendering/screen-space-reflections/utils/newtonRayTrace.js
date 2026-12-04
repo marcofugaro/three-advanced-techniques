@@ -8,6 +8,7 @@
  *
  *   const camera = { perspective: true, projection, near, far }        // projection: vec4 (pe0, pe5, pe8, pe9)
  *   const gBuffer = { depthNode, normalsNode, resolution }             // texture nodes, vec2 size in px
+ *   gBuffer.backDepthNode = backDepth                                  // optional: farthest back faces' depth, 0: none
  *   const ray = reflectionRay(camera, gBuffer, { uv, depth, normals, horizon, originOffset })
  *   const segment = clipScreenRay({ origin: ray.origin, direction: ray.direction, camera, gBuffer, maxDistance,
  *     minDistancePx, originDepth: depth })
@@ -21,6 +22,10 @@
  *
  * A refraction caller passes `direction = refract(V, N, 1 / ior)`, its own seed, and `frontFacing: false` where exit
  * faces are wanted.
+ *
+ * Without `backDepthNode`, a ray that passes behind what the depth buffer shows passes behind a thin object, whatever
+ * stands there. With it, the space between an object's visible surface and the farthest back face behind it is solid:
+ * a ray that gets in there hits the object's unseen side, at the point where it entered.
  */
 import {
   abs,
@@ -52,6 +57,9 @@ import {
 
 /** The depth given to background texels: infinitely far for the probes. */
 export const BIG = 65504
+
+/** Bisection steps that find where a ray entered an object through its unseen side (see insideAt). */
+export const ENTRY_STEPS = 6
 
 /** Loop bounds baked into the shaders (the counts themselves are uniforms): probes, guard probes, iterations. */
 export const K_MAX = 8
@@ -314,6 +322,26 @@ export function clipScreenRay({ origin: O, direction: R, camera, gBuffer, maxDis
 // ── Acceptance ──────────────────────────────────────────────────────
 
 /**
+ * Whether view-space point `x` lies inside an object, on screen: behind the surface the depth buffer shows at its
+ * texel and in front of the farthest back face there (`gBuffer.backDepthNode`, 0 where none) or less than `beyond`
+ * behind it, within `eps` of depth.
+ */
+export function insideAt(camera, gBuffer, x, eps, beyond = float(0)) {
+  const uv = uvFromView(camera, x).toVar()
+  const tx = ivec2(texelOf(gBuffer, uv)).toVar()
+  const front = gBuffer.depthNode.load(tx).r
+  const back = gBuffer.backDepthNode.load(tx).r
+  const d = x.z.negate()
+  const onScreen = uv.x.greaterThanEqual(0).and(uv.x.lessThanEqual(1)).and(uv.y.greaterThanEqual(0))
+  return onScreen
+    .and(uv.y.lessThanEqual(1))
+    .and(front.greaterThan(0))
+    .and(back.greaterThan(front))
+    .and(d.greaterThan(front.mul(eps.add(1))))
+    .and(d.lessThanEqual(back.mul(eps.add(1)).add(beyond)))
+}
+
+/**
  * The paper's 1-px test against the facet, a slope-scaled depth guard along the view ray, and the guards (on
  * screen, w > 0, front facing, not a self-hit, not the background). Returns { hit, reason, uv }.
  */
@@ -403,6 +431,9 @@ export function traceNewton({
   xi,
 }) {
   const EPS = S.crossingEpsilon
+  const backDepth = gBuffer.backDepthNode ?? null
+  // an object's far side is `thickness` thick too: the gap under a car, below its farthest back face, is solid
+  const insideOf = (s) => insideAt(camera, gBuffer, O.add(R.mul(s)), EPS, S.thickness)
   const seeded = seed ? bool(seed.valid).toVar() : bool(false)
   const sSeed = seed ? float(seed.s).toVar() : float(0)
   const seedKind = seed ? int(seed.kind).toVar() : int(0)
@@ -482,16 +513,20 @@ export function traceNewton({
     Loop(Math.ceil(K_MAX / batch), ({ i: j }) => {
       const ts = []
       const ds = []
+      const bs = []
       const index = (k) => float(j).mul(batch).add(k)
       // the batch's loads first: their addresses depend only on t
       for (let k = 0; k < batch; k++) {
         const t = probeT(min(index(k), max(count.sub(1), 0))).toVar()
         const d = float(BIG).toVar()
+        const b = backDepth ? float(0).toVar() : null
         If(index(k).lessThan(count).and(index(k).greaterThanEqual(first0)), () => {
           d.assign(depthAt(gBuffer, seg.uvOf(t)))
+          if (backDepth) b.assign(backDepth.load(ivec2(texelOf(gBuffer, seg.uvOf(t)))).r)
         })
         ts.push(t)
         ds.push(d)
+        bs.push(b)
       }
       for (let k = 0; k < batch; k++) {
         If(haveGated.not().and(index(k).lessThan(count)).and(index(k).greaterThanEqual(first0)), () => {
@@ -509,7 +544,11 @@ export function traceNewton({
               haveFirst.assign(true)
               assignBracket(first, sFront, gFront, s, g)
             })
-            If(g.lessThanEqual(gate), () => {
+            // a probe inside an object (in front of its back face) stops the search there, however deep
+            const inside = backDepth
+              ? bs[k].greaterThan(ds[k]).and(dR.lessThanEqual(bs[k].mul(EPS.add(1)).add(S.thickness)))
+              : null
+            If(backDepth ? g.lessThanEqual(gate).or(inside) : g.lessThanEqual(gate), () => {
               haveGated.assign(true)
               gatedAt.assign(index(k))
               assignBracket(gated, sFront, gFront, s, g)
@@ -588,7 +627,8 @@ export function traceNewton({
       // under a still camera, last frame's own hit that the polish can't reproduce holds while its texel's facet
       // still accepts it
       If(holdSeed.and(seedHit.not()), () => {
-        If(accept(sSeed, seedPlane).hit, () => {
+        // (or, inside an object, the entry its unseen side gave it)
+        If(backDepth ? accept(sSeed, seedPlane).hit.or(insideOf(sSeed)) : accept(sSeed, seedPlane).hit, () => {
           seedHit.assign(true)
           sPolished.assign(sSeed)
           polishReason.assign(REASON.HIT)
@@ -730,14 +770,34 @@ export function traceNewton({
       const final = accept(sC, plane)
       hit.assign(final.hit)
       reason.assign(final.reason)
+      if (backDepth) {
+        // behind the bracket's far end is no surface the depth buffer shows but the inside of an object: the ray got
+        // in through a side the screen doesn't see, and hits there, where it entered
+        If(final.hit.not().and(closed).and(insideOf(sb)), () => {
+          const tIn = seg.tOfS(sa).toVar()
+          const tOut = seg.tOfS(sb).toVar()
+          Loop(ENTRY_STEPS, () => {
+            const tMid = tIn.add(tOut).mul(0.5).toVar()
+            If(insideOf(seg.sOf(tMid)), () => {
+              tOut.assign(tMid)
+            }).Else(() => {
+              tIn.assign(tMid)
+            })
+          })
+          hit.assign(true)
+          sC.assign(seg.sOf(tOut))
+          reason.assign(REASON.HIT)
+          passBehind.assign(false)
+        })
+      }
       // a cold search that passes behind a step finds no crossing there: nothing to retry, search on past it
-      If(passBehind.and(final.hit.not()).and(seeded.not()), () => {
+      If(passBehind.and(hit.not()).and(seeded.not()), () => {
         reason.assign(REASON.NO_CROSSING)
         retryable.assign(false)
         pastStep.assign(haveGated.and(gatedAt.add(1).lessThan(count)))
         resumeAt.assign(gatedAt.add(1))
       })
-      If(guardFound.and(final.hit.not()), () => {
+      If(guardFound.and(hit.not()), () => {
         hit.assign(seedHit)
         sC.assign(select(seedHit, sPolished, sSeed))
         reason.assign(select(seedHit, int(REASON.HIT), polishReason))

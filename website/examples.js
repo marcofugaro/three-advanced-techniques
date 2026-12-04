@@ -29,6 +29,15 @@ export const EXAMPLE_CATEGORIES = [
         description:
           "Myron's discus thrower in white marble on a turntable under two rect lights, with gold growing over it by reaction diffusion.",
       },
+      {
+        id: 'neon-hallway',
+        title: 'Neon Hallway',
+        page: 'examples/neon-hallway.html',
+        screenshot: 'examples/screenshots/neon-hallway.webp',
+        technique: null,
+        description:
+          'A corridor of orange neon arches over a glossy floor, its reflections blurred like brushed metal, with a neon smiley grinning on the far wall.',
+      },
     ],
   },
   {
