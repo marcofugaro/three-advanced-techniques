@@ -719,11 +719,26 @@ function homePage(ctx) {
     </div>`
 }
 
-// The README's first paragraph leads the page, the rest follows the page's own sections.
+// The README's first paragraph leads the page; splitUsage places the rest among the page's own sections.
 function splitLead(html) {
   const match = /^\s*<p>([\s\S]*?)<\/p>/.exec(html ?? '')
   return match ? { lead: match[1], rest: html.slice(match[0].length) } : { lead: '', rest: html ?? '' }
 }
+
+// The README's Usage goes above the Reference, its other sections below, and anything before Usage stays with the
+// lead. Without a Usage heading, the text before the first heading is the usage; with Usage under each module's
+// section, all of it goes above.
+function splitUsage(html) {
+  const sections = html.trim().split(/(?=<h2)/)
+  const at = sections.findIndex((section) => section.startsWith('<h2>Usage</h2>'))
+  if (at >= 0) return { intro: sections.slice(0, at).join(''), usage: sections[at], after: sections.slice(at + 1).join('') }
+  const [first, ...others] = sections
+  if (first && !first.startsWith('<h2')) return { intro: '', usage: `<h2>Usage</h2>${first}`, after: others.join('') }
+  return { intro: '', usage: html, after: '' }
+}
+
+const readmeProse = (html, ctx) =>
+  html ? `<div class="prose readme" data-headings="readme">${linkCodes(html, ctx)}</div>` : ''
 
 function techniquePage(technique, ctx) {
   const category = categoryOf(technique.category, ctx)
@@ -731,6 +746,7 @@ function techniquePage(technique, ctx) {
   const modules = technique.modules.map((id) => ctx.docs.modules[id]).filter(Boolean)
   const used = examples.length > 0 ? [] : [...new Set(modules.flatMap((m) => usedIn(m, ctx)))]
   const { lead, rest } = splitLead(technique.readme)
+  const { intro, usage, after } = splitUsage(rest)
   const folder = technique.folder && technique.folder !== 'utils' ? `${ctx.repo}/tree/main/${technique.folder}` : null
   const source = folder ?? (modules[0] ? `${ctx.repo}/blob/main/${modules[0].source}` : ctx.repo)
   return `
@@ -739,7 +755,7 @@ function techniquePage(technique, ctx) {
         <header class="doc-header">
           <nav class="doc-crumbs" aria-label="Breadcrumb"><a href="${href()}">Docs</a><span aria-hidden="true">/</span><span>${esc(category.title)}</span></nav>
           <h1>${esc(technique.title)}</h1>
-          <div class="doc-lead prose">${linkCodes(lead, ctx) || esc(technique.summary)}</div>
+          <div class="doc-lead prose">${linkCodes(lead, ctx) || esc(technique.summary)}${linkCodes(intro, ctx)}</div>
           <div class="button-row doc-actions">
             ${examples[0] ? `<a class="btn btn-primary btn-sm" href="${exampleHref(examples[0].id)}">${icon('play')}Open example</a>` : ''}
             ${modules[0] ? `<a class="btn btn-sm" href="${href(modules[0].id)}">${icon('book')}Reference</a>` : ''}
@@ -761,12 +777,14 @@ function techniquePage(technique, ctx) {
               : ''
         }
 
+        ${readmeProse(usage, ctx)}
+
         <section class="doc-section">
           ${sectionHead('Reference', 'modules', `<span class="doc-section-meta">${esc(plural(modules.length, 'module'))}</span>`)}
           ${apiCards(modules, ctx)}
         </section>
 
-        <div class="prose readme" data-headings="readme">${linkCodes(rest, ctx)}</div>
+        ${readmeProse(after, ctx)}
         ${pager(technique.id, ctx)}
       </article>
       ${outlineAside()}
@@ -834,15 +852,6 @@ function modulePage(module, ctx) {
         </header>
 
         ${
-          rest || module.usage || module.outro
-            ? `<section class="doc-section">
-                ${sectionHead('Usage', 'usage')}
-                <div class="prose">${linkCodes(rest, ctx, module.id)}${module.usage ?? ''}${linkCodes(module.outro ?? '', ctx, module.id)}</div>
-              </section>`
-            : ''
-        }
-
-        ${
           examples.length > 0
             ? `<section class="doc-section">
                 ${sectionHead('Used in', 'examples', `<span class="doc-section-meta">${esc(plural(examples.length, 'example'))}</span>`)}
@@ -852,10 +861,10 @@ function modulePage(module, ctx) {
         }
 
         ${
-          module.guide
+          rest || module.usage || module.outro
             ? `<section class="doc-section">
-                ${sectionHead('Guide', 'guide')}
-                <div class="prose" data-headings="guide">${linkCodes(module.guide, ctx, module.id)}</div>
+                ${sectionHead('Usage', 'usage')}
+                <div class="prose">${linkCodes(rest, ctx, module.id)}${module.usage ?? ''}${linkCodes(module.outro ?? '', ctx, module.id)}</div>
               </section>`
             : ''
         }
@@ -872,6 +881,15 @@ function modulePage(module, ctx) {
             )
             .join('')}
         </section>
+
+        ${
+          module.guide
+            ? `<section class="doc-section">
+                ${sectionHead('Guide', 'guide')}
+                <div class="prose" data-headings="guide">${linkCodes(module.guide, ctx, module.id)}</div>
+              </section>`
+            : ''
+        }
         ${pager(module.id, ctx)}
       </article>
       ${outlineAside()}
