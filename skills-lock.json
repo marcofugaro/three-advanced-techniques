@@ -1,0 +1,12 @@
+{
+  "skills": {
+    "webgpu-trace": {
+      "commit": "c9afcffa197b0ebdeb91f01f9e0d621c22d5c220",
+      "computedHash": "138d981c1c5282a7a7260b576ad5403e01738060682032e28991cd27396819f5",
+      "skillPath": "skills/webgpu-trace/SKILL.md",
+      "source": "marcofugaro/webgpu-trace",
+      "sourceType": "github"
+    }
+  },
+  "version": 2
+}
