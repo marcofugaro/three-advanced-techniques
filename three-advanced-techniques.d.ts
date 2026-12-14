@@ -4,8 +4,10 @@
 //
 
 export * from './rendering/ambient-occlusion/XeGTAONode.js'
+export * from './rendering/area-light/FastRectAreaLight.js'
 export * from './rendering/area-light/RectAreaLightShadow.js'
-export * from './rendering/area-light/rectAreaLTC.js'
+export * from './rendering/area-light/RectAreaLightWrap.js'
+export * from './rendering/area-light/utils/rectAreaLTC.js'
 export * from './rendering/bloom/BloomNode.js'
 export * from './rendering/environment-lighting/IrradianceProbeColumn.js'
 export * from './rendering/environment-lighting/SlicedPMREMGenerator.js'

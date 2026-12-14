@@ -41,6 +41,7 @@
     },
     "./rendering/*": "./rendering/*",
     "./simulations/*": "./simulations/*",
+    "./utils/blueNoise.js": "./utils/blueNoise.js",
     "./utils/GPUTierDetector.js": "./utils/GPUTierDetector.js"
   },
   "files": [
@@ -48,6 +49,7 @@
     "three-advanced-techniques.d.ts",
     "rendering/",
     "simulations/",
+    "utils/blueNoise.js",
     "utils/compileQuad.js",
     "utils/GPUTierDetector.js",
     "!**/*.html",

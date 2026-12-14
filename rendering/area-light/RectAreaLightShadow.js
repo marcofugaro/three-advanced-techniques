@@ -1,4 +1,4 @@
-// Screen-space ray-marched soft shadows for THREE.RectAreaLight: sharp at contact, softer with distance, from casters
+// Screen-space ray-traced soft shadows for THREE.RectAreaLight: sharp at contact, softer with distance, from casters
 // that move, deform and animate.
 //
 //   import { RectAreaLightShadow } from 'three-advanced-techniques'
@@ -14,9 +14,16 @@
 // Casters set `castShadow`. Receivers need a MeshStandardNodeMaterial or MeshPhysicalNodeMaterial: other materials take
 // no rect-area light.
 //
-// The estimator marches the shadow map toward `lightSamples` stratified points on the emitter (Xie, Tabellion &
-// Pearce, EGSR 2007), clips each segment to the casters' box, dithers the probes, advances the sample set along R2
-// every frame, accumulates the mask over frames, blurs it, and upsamples it into the light.
+// The estimator traces rays toward `lightSamples` stratified points on the emitter (Xie, Tabellion & Pearce, EGSR
+// 2007) through the shadow map, clips each segment to the casters' box, advances the sample set along R2 every frame,
+// accumulates the mask over frames, blurs it, and upsamples it into the light. Where a moving caster leaves a texel
+// little history, it traces up to `motionLightSamples` rays instead.
+//
+// Each ray is traced exactly, whatever its length: it crosses the shadow map cell by cell through a pyramid of the
+// casters' depth spans (each cell holds the nearest and farthest caster depth of the texels under it), skips every
+// cell whose span its depth misses, and tests the texels it crosses only where a caster may block it. A ray is
+// blocked exactly where some texel it crosses holds a caster over the depths it passes there, in either of the map's
+// two layers: a caster that two others hide from the light's centre is still missed.
 //
 // How the passes meet the host's scene:
 // - Each frame's passes run between `RendererUtils.resetRendererAndSceneState()` and its restore, as three's
@@ -27,12 +34,12 @@
 //   meshes, lines and points (`traverseVisible`). With `animatedBounds`, skinned, instanced and batched meshes are
 //   measured in their live pose (skinnedMeshBounds.js): `Box3.expandByObject` reuses the box three cached at
 //   their first use.
-// - The casters' boxes are packed into at most `maxCasterBoxes` slots (`mergeCasterBoxes`), and each marched ray is
-//   clipped to the hull of the slots it crosses, so a floor ray beside one caster marches that caster's box only.
+// - The casters' boxes are packed into at most `maxCasterBoxes` slots (`mergeCasterBoxes`), and each traced ray is
+//   clipped to the hull of the slots it crosses, so a floor ray beside one caster traces that caster's box only.
 //   On the frames the factor pass writes the dynamic flag (below), a moving caster's slot also holds last frame's
 //   pose, and a caster that vanished leaves its last box for one frame.
-// - The shadow camera is fitted to the slots every frame (`autoFitShadowCamera`), and the shadow map re-renders
-//   every frame (`shadowMapAutoUpdate`).
+// - The shadow camera is fitted to the casters' own boxes every frame (`autoFitShadowCamera`): their union can reach
+//   behind a tilted light that none of them reaches. The shadow map re-renders every frame (`shadowMapAutoUpdate`).
 // - The shadow map draws the `castShadow` meshes, lines and points through a render-object filter that wraps each draw
 //   in their `onBeforeShadow()` and `onAfterShadow()`, as three's shadow pass does, so a casting child of a
 //   non-casting mesh still casts and no `visible` flag is ever written.
@@ -50,7 +57,15 @@
 //   alpha-tested sources through a copy of the override, which keeps the `alphaTest` the renderer copies over from
 //   crossing 0 and rebuilding every render object. Blending stays off because the override inherits `transparent` as
 //   null, which turns it on, and blending is invalid on the R8 shadow target.
-// - The shadow map's colour target is R8 and never written: the march reads its depth.
+// - The shadow map's colour target is R8 and never written: the trace reads its depth. With `shadowMapLayers` 2, a
+//   second pass keeps the nearest caster surface past the first layer, so a caster another hides from the light's
+//   centre still casts, `rayBias` thick. With `casterThickness: 'backFaces'`, a third pass keeps the casters' nearest
+//   back faces, so a first-layer caster spans its real thickness, not `rayBias`. One compute pass then folds the
+//   layers into the pyramid of depth spans the trace skips through.
+// - A ray leaving a surface the light grazes starts past that surface's own depths in the shadow map, where the map
+//   holds the surface at all: each texel stores one depth for a stretch of it, so a ray starting `rayStartOffset` off
+//   would meet the surface again, in rows of dots. A receiver the map doesn't hold, such as a floor that casts
+//   nothing, keeps `rayStartOffset`, so a thin caster's shadow on it still starts at the caster.
 // - With `motionVectors`, the prepass writes each receiver's screen motion, previous view depth and world
 //   displacement (MotionVectorMaterial, from a MotionHistory of the shadow's own), never three's `velocity`, which an
 //   extra pass would corrupt for the host. With `referenceDepth: 'fragment'` it runs at the mask's resolution, and
@@ -63,8 +78,10 @@
 //   of a silhouette. With motion vectors, edge-aware and dynamic history all off, it reprojects by the camera alone.
 // - With `dynamicHistory` and the accumulator on, the factor pass flags each texel whose rays cross the box of a
 //   caster that moved, appeared or vanished (every box, when the light moved), with the rank by speed of the fastest
-//   such box: each box allows L = 1 + `dynamicLagTolerance` / its own caster's speed frames of history. The resolve
-//   dilates the flag over 3×3 texels and remembers it for `dynamicMemory` × L frames of the fastest moving caster; a
+//   such box. Those boxes are the moving casters' own, packed only with one another into at most 8, not the slots,
+//   which also hold still casters and would flag their shadows too: each box allows L = 1 + `dynamicLagTolerance` /
+//   its own caster's speed frames of history. The resolve dilates the flag over 3×3 texels and remembers it for
+//   `dynamicMemory` × L frames of the fastest moving caster; a
 //   flagged texel keeps at most the L of the fastest box its rays crossed, a remembered one the fastest caster's L,
 //   clipped at `dynamicVarianceClipGamma` deviations: a moving shadow then trails its caster by at most
 //   `dynamicLagTolerance`, a slow caster's shadow keeps a longer history than a fast one's, and still regions keep
@@ -111,6 +128,7 @@ import {
   vec4,
   float,
   int,
+  ivec2,
   mix,
   max,
   min,
@@ -119,6 +137,7 @@ import {
   floor,
   fract,
   step,
+  instanceIndex,
   uniform,
   uniformArray,
   storage,
@@ -128,25 +147,61 @@ import {
   screenUV,
   uv,
   positionView,
+  normalViewGeometry,
+  cross,
+  sqrt,
+  tan,
   getViewPosition,
   texture as textureNode,
   interleavedGradientNoise,
   nodeObject,
 } from 'three/tsl'
-import { generateBlueNoiseTexture } from './utils/blueNoise.js'
 import {
   MotionHistory,
   MotionVectorMaterial,
   getSourceAlphaNode,
   renderObjectWithSourceAlpha,
 } from './utils/MotionVectorMaterial.js'
-import './rectAreaLTC.js' // three's RectAreaLight, with its LTC tables
+import './utils/rectAreaLTC.js' // three's RectAreaLight, with its LTC tables
 import { compileQuad } from '../../utils/compileQuad.js'
+import { generateBlueNoiseTexture } from '../../utils/blueNoise.js'
 import { expandByAnimatedObject, getSkinnedDisplacementBound } from './utils/skinnedMeshBounds.js'
 
 const _quadMesh = /*@__PURE__*/ new THREE.QuadMesh()
 const _size = /*@__PURE__*/ new THREE.Vector2()
 const _fitBox = /*@__PURE__*/ new THREE.Box3()
+const _oneBox = [null]
+
+// Metres a caster surface must lie behind the shadow map's first layer to be kept in its second.
+const PEEL_GAP = 0.01
+// How far a ray must rise off its receiver before it is tested, in shadow-map texels across the surface: the map holds
+// the surface's depth at each texel's centre, up to √½ texel aside.
+const SELF_CLEARANCE_TEXELS = 0.75
+// How far from the depth stored at its texel a receiver's plane may pass and still be the surface stored there, in
+// shadow-map texels: this, plus this share of the depth the plane gains across a texel as the light grazes it.
+const SELF_DEPTH_TOLERANCE = 0.25
+const SELF_SLOPE_TOLERANCE = 0.1
+// The sine of the angle under which a receiver turned this little toward the light's centre counts as held by the map
+// whatever the test: one so near edge-on covers too few of the map's texels to find itself in them.
+const SELF_EDGE_ON = 0.1
+
+// Levels of the casters' depth-span pyramid above the shadow map's texels: its coarsest cells are 2^6 = 64 texels wide.
+const SPAN_LEVELS = 6
+// The level a ray's trace starts at, and the most cells it visits: past them, the rest of its segment counts as
+// blocked.
+const TRACE_START_LEVEL = 2
+const MAX_TRACE_CELLS = 64
+// The bounds of a span that holds no caster: no depth lies between them.
+const EMPTY_DEPTH = 1e30
+// The widest pyramid that keeps its texels' spans, read where the trace reaches a texel: a wider one's would outgrow a
+// storage binding (128 MiB), and the trace reads them from the map's layers instead.
+const MAX_SPAN_TEXELS_SIDE = 2048
+// The span pyramid of a `mapSize` map: its side, a power of two, its levels above the texels, and where level m starts
+// in its buffer, past the (side / 2^k)² cells of each level k below it, the texels' (level 0) first where it keeps them.
+const pyramidSideOf = (mapSize) => 2 ** Math.ceil(Math.log2(Math.max(2, mapSize)))
+const pyramidLevelsOf = (side) => Math.min(SPAN_LEVELS, Math.log2(side))
+const pyramidOffsetOf = (side, m) =>
+  (4 * (side * side - (side >> m) ** 2)) / 3 - (side <= MAX_SPAN_TEXELS_SIDE ? 0 : side * side)
 const expandFitBox = (object) => expandByAnimatedObject(_fitBox, object)
 const _corner = /*@__PURE__*/ new THREE.Vector3()
 const _sphere = /*@__PURE__*/ new THREE.Sphere()
@@ -162,6 +217,12 @@ const _warned = []
 let _disposedMask = null
 let _disposedDepth = null
 
+function pickOption(name, value, choices) {
+  if (choices.includes(value)) return value
+  console.warn(`RectAreaLightShadow: ${name} must be ${choices.map((c) => `'${c}'`).join(' or ')}, not "${value}"; using '${choices[0]}'.`)
+  return choices[0]
+}
+
 function warnOnce(message) {
   if (_warned.includes(message)) return
   _warned.push(message)
@@ -174,13 +235,16 @@ function warnOnce(message) {
 const PHI1 = 0.7548776662466927
 const PHI2 = 0.5698402909980532
 
-// Most caster boxes the march can clip to.
+// Most caster boxes the trace can clip to.
 const MAX_CASTER_BOXES = 8
+// Most boxes the moving casters are packed into for the dynamic flag.
+const MAX_MOVING_BOXES = 8
 
 // Caster boxes `mergeCasterBoxes` pre-merges down to before its greedy pass, which is cubic in their count.
 const PRE_MERGE_LIMIT = 16
 
 const clampCasterBoxes = (count) => Math.min(MAX_CASTER_BOXES, Math.max(1, Math.round(count) || 1))
+const clampLayers = (count) => (Math.round(count) === 1 ? 1 : 2)
 
 // The empty interval a ray's slot hull starts from: wider than any `rayLength`, finite in f32.
 const EMPTY_HULL = 1e6
@@ -213,6 +277,10 @@ const MIN_FIT_DEPTH = 0.01
 
 // The blur's radius is `blurSize` × this ÷ the surface's depth, in metres: the same at any camera near.
 const BLUR_REFERENCE_DEPTH = 0.01
+// How far off the plane of the centre's surface a blur tap may lie, in inverse depth relative to the centre's: this
+// share of the plane's own change out to the tap, plus a floor. The floor also bounds the upsample's taps.
+const PLANE_SLOPE_TOLERANCE = 0.25
+const PLANE_DEPTH_TOLERANCE = 0.004
 
 // How far, as a fraction of its radius, a skinned, instanced or batched caster's live box may reach past the cube
 // round the bounding sphere three culls it by before the sphere counts as stale. A box's corners lie outside any
@@ -222,6 +290,7 @@ const BLUR_REFERENCE_DEPTH = 0.01
 const STALE_SPHERE_SLACK = 0.1
 
 const REFERENCE_DEPTHS = ['fragment', 'prepass']
+const CASTER_THICKNESSES = ['backFaces', 'rayBias']
 
 // renderObjectWithSourceAlpha()'s options for the shadow map: `maskShadowNode` and `shadowSide` first.
 const SHADOW_MAP_SOURCE = Object.freeze({ shadow: true })
@@ -461,7 +530,7 @@ function preMerge(entries, count, statics, out) {
 }
 
 /**
- * Packs caster boxes into at most `maxCount` slots, for a march that clips each ray to the hull of the slots it
+ * Packs caster boxes into at most `maxCount` slots, for a trace that clips each ray to the hull of the slots it
  * crosses. While more than `maxCount` remain, the pair with the smallest key (states differ ? 1 : 0,
  * vol(A ∪ B) − vol(A) − vol(B), i, j) merges; a pair in one state whose union adds no volume merges at any count, so
  * the meshes of one character share a slot. A merged slot is dynamic when either was, at the larger speed. Past
@@ -543,27 +612,47 @@ export function mergeCasterBoxes(entries, maxCount, out) {
  * @return {boolean} Whether the projection changed.
  */
 export function fitPerspectiveToBox(camera, box, padding = 0) {
-  if (box.isEmpty()) return false
+  _oneBox[0] = box
+  return fitPerspectiveToBoxes(camera, _oneBox, padding)
+}
+
+/**
+ * fitPerspectiveToBox() over every box of `boxes`, empty ones skipped: tighter than their union, whose corners can
+ * reach behind a tilted light that no box reaches.
+ *
+ * @param {THREE.PerspectiveCamera} camera
+ * @param {ArrayLike<THREE.Box3>} boxes
+ * @param {number} [padding=0]
+ * @return {boolean} Whether the projection changed.
+ */
+function fitPerspectiveToBoxes(camera, boxes, padding = 0) {
   const e = camera.matrixWorldInverse.elements
-  let maxAngle = 0
+  let maxTan2 = 0
   let near = Infinity
   let far = 0
   let behind = false
-  for (let i = 0; i < 8; i++) {
-    const x = i & 1 ? box.max.x + padding : box.min.x - padding
-    const y = i & 2 ? box.max.y + padding : box.min.y - padding
-    const z = i & 4 ? box.max.z + padding : box.min.z - padding
-    const depth = -(e[2] * x + e[6] * y + e[10] * z + e[14])
-    if (depth <= MIN_FIT_DEPTH) {
-      behind = true
-      continue
+  let any = false
+  for (let b = 0; b < boxes.length; b++) {
+    const box = boxes[b]
+    if (box.isEmpty()) continue
+    any = true
+    for (let i = 0; i < 8; i++) {
+      const x = i & 1 ? box.max.x + padding : box.min.x - padding
+      const y = i & 2 ? box.max.y + padding : box.min.y - padding
+      const z = i & 4 ? box.max.z + padding : box.min.z - padding
+      const depth = -(e[2] * x + e[6] * y + e[10] * z + e[14])
+      if (depth <= MIN_FIT_DEPTH) {
+        behind = true
+        continue
+      }
+      const vx = e[0] * x + e[4] * y + e[8] * z + e[12]
+      const vy = e[1] * x + e[5] * y + e[9] * z + e[13]
+      maxTan2 = Math.max(maxTan2, (vx * vx + vy * vy) / (depth * depth))
+      near = Math.min(near, depth)
+      far = Math.max(far, depth)
     }
-    const vx = e[0] * x + e[4] * y + e[8] * z + e[12]
-    const vy = e[1] * x + e[5] * y + e[9] * z + e[13]
-    maxAngle = Math.max(maxAngle, Math.atan2(Math.sqrt(vx * vx + vy * vy), depth))
-    near = Math.min(near, depth)
-    far = Math.max(far, depth)
   }
+  if (!any) return false
   let fov
   if (behind) {
     warnOnce('a caster box reaches behind the light: the shadow camera falls back to a 160° frustum.')
@@ -571,7 +660,7 @@ export function fitPerspectiveToBox(camera, box, padding = 0) {
     near = MIN_FIT_DEPTH
     far = Math.max(far, 2 * MIN_FIT_DEPTH)
   } else {
-    fov = Math.min(160, Math.max(1, 2 * maxAngle * THREE.MathUtils.RAD2DEG))
+    fov = Math.min(160, Math.max(1, 2 * Math.atan(Math.sqrt(maxTan2)) * THREE.MathUtils.RAD2DEG))
     near = Math.max(MIN_FIT_DEPTH, near)
   }
   if (fov === camera.fov && near === camera.near && far === camera.far) return false
@@ -649,29 +738,29 @@ const DEFAULTS = {
   bias: -0.0005,
   normalBias: 0.02,
   lightSamples: 4,
-  rayMarchSteps: 10,
+  // Rays a texel takes in all where its rays cross a moving caster's box, which leaves it little history to average,
+  // and divided by the frames it has kept once the caster has gone, while its history grows back.
+  motionLightSamples: 16,
   rayStartOffset: 0.05,
   rayLength: 5,
   rayBias: 0.2,
+  // How far behind its surface, as the light's centre sees it, a caster reaches: to its nearest back face
+  // ('backFaces'), or `rayBias` ('rayBias'). 'backFaces' falls back to `rayBias` where it finds no back face of the
+  // caster's own (an open mesh, a sheet facing the light) and in the second layer.
+  casterThickness: 'backFaces',
+  // The thinnest a caster counts as with 'backFaces', in metres: a sheet seen edge-on still blocks.
+  minCasterThickness: 0.02,
   blurEnabled: true,
   blurIterations: 4,
   blurSize: 1.0,
   blurSharp: 2.0,
   blurThreshold: 0.2,
   depthBias: 3.0,
-  // Clip each marched segment to the hull of the caster boxes (`casterBoxes`)
-  // it crosses: outside them the shadow map holds nothing to hit, and the
-  // clip shortens the step: `rayMarchSteps` steps over `rayLength` 5 m is a
-  // 0.495 m step, which walks past 0.10-0.15 m limbs. `false` is
-  // bit-identical to the unclipped march.
+  // Clip each traced segment to the hull of the caster boxes (`casterBoxes`) it crosses: outside them the shadow map
+  // holds nothing to hit. The trace is exact either way; the clip only spares it cells.
   clipCasterBounds: true,
-  // World-space slack around each caster box, in metres. Too tight leaks light
-  // at a rim; too loose gives the step length back.
+  // World-space slack around each caster box, in metres: too tight leaks light at a rim, too loose costs cells.
   casterBoundsMargin: 0.1,
-  // Dithers where inside its own step each probe lands, one phase per
-  // (pixel, sample). The step boundaries stay put, so the depth intervals
-  // stay gapless. 0 is bit-identical to a centred probe.
-  marchJitterAmplitude: 1,
   // Advance the whole sample set along R2 once per frame, so the accumulator
   // below averages different realisations rather than copies of one.
   noiseFrameJitter: true,
@@ -683,7 +772,7 @@ const DEFAULTS = {
   // Reject history whose stored depth differs from where the current surface
   // should have been last frame by more than this fraction of its distance.
   disocclusionDepthRel: 0.02,
-  // Half-width of the variance clip box, in local standard deviations. Lower
+  // Half-width of the variance clip box, in local standard deviations, and never under 1/lightSamples. Lower
   // clips harder: less lag behind a moving light, more noise.
   varianceClipGamma: 2,
   // Fraction of the drawing buffer the mask and blur run at.
@@ -695,14 +784,16 @@ const DEFAULTS = {
   noiseType: 'blue',
   blueNoiseSize: 64,
   // A tile to sample instead of generating one: shared between instances, or
-  // the same tile across an A/B. Square, RepeatWrapping on both axes and
-  // NoColorSpace, since it tiles the screen as raw values; give `blueNoiseSize`
-  // too while its image is still loading. Read at texel centres, so its
+  // the same tile across an A/B. Square, its own noise in red and in green,
+  // RepeatWrapping on both axes and NoColorSpace, since it tiles the screen as
+  // raw values; give `blueNoiseSize` too while its image is still loading. Read at texel centres, so its
   // filters don't matter. Not disposed by `dispose()`; unused with 'ign' noise.
   blueNoiseTexture: null,
   // Animated content.
   animatedBounds: true,
   maxCasterBoxes: 4,
+  // Depth layers of the shadow map: the second keeps a caster that another hides from the light's centre casting.
+  shadowMapLayers: 2,
   shadowMapAutoUpdate: true,
   autoFitShadowCamera: true,
   shadowFitPadding: 0.05,
@@ -750,7 +841,7 @@ export class RectAreaLightShadow {
 
   /**
    * What the last `render()` did, updated in place. `frame` counts the frames whose passes ran; `casterCount` the
-   * visible `castShadow` meshes, lines and points; `slotCount` the caster boxes the march was clipped to, and
+   * visible `castShadow` meshes, lines and points; `slotCount` the caster boxes the trace was clipped to, and
    * `dynamicSlotCount` those holding a caster that moved; `compiledSlots` the boxes the factor pass tests. With
    * `dynamicHistory` and the accumulator on (else 0): `dynamicHistoryLength`, the most frames of reprojected history
    * the fastest moving caster allows, which texels flagged by its box and remembered texels keep (texels flagged by
@@ -776,7 +867,7 @@ export class RectAreaLightShadow {
   /**
    * The THREE.Layers the main-camera prepass draws, in place of the camera's own, or null for the camera's: the
    * receivers, and a cheaper stand-in for a costly mesh on a layer the camera doesn't see. The prepass's depth is the
-   * surface the mask is marched from and the depth the upsample weighs each texel by, so a stand-in keeps the
+   * surface the mask is traced from and the depth the upsample weighs each texel by, so a stand-in keeps the
    * silhouette the mask stops at. Read at each `render()` and by `compileAsync()`.
    */
   prepassLayers = null
@@ -814,10 +905,11 @@ export class RectAreaLightShadow {
 
     // Compile-time params (baked into Fn: a change requires reconstruction).
     this.#lightSamples = opts.lightSamples
-    this.#rayMarchSteps = opts.rayMarchSteps
+    this.#motionLightSamples = Math.max(1, Math.round(opts.motionLightSamples) || 1)
     this.#noiseType = opts.noiseType
     this.#blueNoiseSize = opts.blueNoiseSize
     this.#mapSize = opts.mapSize | 0
+    this.#shadowMapSizeNode = uniform(this.#mapSize)
 
     this.enabledNode = uniform(opts.enabled ? 1 : 0)
     this.rayStartOffsetNode = uniform(opts.rayStartOffset)
@@ -829,22 +921,22 @@ export class RectAreaLightShadow {
     this.depthBiasNode = uniform(opts.depthBias)
     this.upsampleDepthBiasNode = uniform(opts.upsampleDepthBias)
     this.clipCasterBoundsNode = uniform(opts.clipCasterBounds ? 1 : 0)
-    this.marchJitterAmplitudeNode = uniform(opts.marchJitterAmplitude)
     this.#casterBoundsMargin = opts.casterBoundsMargin
     this.#noiseFrameJitter = !!opts.noiseFrameJitter
     this.#noiseOffsetNode = uniform(new THREE.Vector2())
+    this.#motionNoiseOffsetNode = uniform(new THREE.Vector2(0.5, 0.5))
     this.historyMaxLengthNode = uniform(opts.historyMaxLength)
     this.disocclusionDepthRelNode = uniform(opts.disocclusionDepthRel)
     this.varianceClipGammaNode = uniform(opts.varianceClipGamma)
+    this.#clipFloorNode = uniform(1 / this.#lightSamples)
     this.#temporalAccumulation = !!opts.temporalAccumulation
     this.#prevViewProjNode = uniform(new THREE.Matrix4())
     this.#prevViewNode = uniform(new THREE.Matrix4())
     // Written before every factor pass: the pass never runs without a caster. The union of the slots below.
     this.#casterBoundsMinNode = uniform(new THREE.Vector3())
     this.#casterBoundsMaxNode = uniform(new THREE.Vector3())
-    // The caster slots: (min.xyz, active) and (max.xyz, rank). On a frame that writes the dynamic flag, a slot holding a
-    // moving caster has its rank by speed among those, 1 for the slowest; every other slot has rank 0. An inactive slot
-    // has w = 0 and keeps its last box, never an inverted one (min > max), which the slab test reads as unbounded.
+    // The caster slots the trace clips to: (min.xyz, active) and (max.xyz, 0). An inactive slot has w = 0 and keeps its
+    // last box, never an inverted one (min > max), which the slab test reads as unbounded.
     this.#slotMinNode = uniformArray(
       Array.from({ length: MAX_CASTER_BOXES }, () => new THREE.Vector4()),
       'vec4',
@@ -853,12 +945,26 @@ export class RectAreaLightShadow {
       Array.from({ length: MAX_CASTER_BOXES }, () => new THREE.Vector4()),
       'vec4',
     )
+    // The moving casters' own boxes, merged only with one another: (min.xyz, 1) and (max.xyz, rank by speed, 1 for the
+    // slowest). The dynamic flag comes from these, not from the slots, which also hold still casters.
+    this.#movingMinNode = uniformArray(
+      Array.from({ length: MAX_MOVING_BOXES }, () => new THREE.Vector4()),
+      'vec4',
+    )
+    this.#movingMaxNode = uniformArray(
+      Array.from({ length: MAX_MOVING_BOXES }, () => new THREE.Vector4()),
+      'vec4',
+    )
+    this.#movingCountNode = uniform(0, 'int')
     this.#blurIterations = Math.max(0, opts.blurIterations | 0)
     this.#blurEnabled = !!opts.blurEnabled
     this.#resolutionScale = Math.min(1, Math.max(0.05, opts.resolutionScale))
 
     this.#animatedBounds = !!opts.animatedBounds
     this.#maxCasterBoxes = clampCasterBoxes(opts.maxCasterBoxes)
+    this.#shadowMapLayers = clampLayers(opts.shadowMapLayers)
+    this.#casterThickness = pickOption('casterThickness', opts.casterThickness, CASTER_THICKNESSES)
+    this.minCasterThicknessNode = uniform(opts.minCasterThickness)
     this.#shadowMapAutoUpdate = !!opts.shadowMapAutoUpdate
     this.#autoFitShadowCamera = !!opts.autoFitShadowCamera
     this.#shadowFitPadding = opts.shadowFitPadding
@@ -910,7 +1016,7 @@ export class RectAreaLightShadow {
         this.#blueNoiseSize = opts.blueNoiseTexture.image?.width || opts.blueNoiseSize
         this.#checkBlueNoiseTile(opts.blueNoiseTexture, Object.hasOwn(given, 'blueNoiseSize'))
       } else {
-        this.#blueNoiseTexture = generateBlueNoiseTexture(opts.blueNoiseSize)
+        this.#blueNoiseTexture = generateBlueNoiseTexture(opts.blueNoiseSize, Math.random, 2)
         this.#blueNoiseTexture.minFilter = THREE.NearestFilter
         this.#blueNoiseTexture.magFilter = THREE.NearestFilter
         this.#ownsBlueNoise = true
@@ -919,7 +1025,7 @@ export class RectAreaLightShadow {
       console.warn(`RectAreaLightShadow: blueNoiseTexture is unused with noiseType '${this.#noiseType}'.`)
     }
 
-    // Colour R8, never written: the march reads the depth.
+    // Colour R8, never written: the trace reads the depth.
     this.#shadowDepthRT = new THREE.RenderTarget(this.#mapSize, this.#mapSize, {
       format: THREE.RedFormat,
       type: THREE.UnsignedByteType,
@@ -930,6 +1036,31 @@ export class RectAreaLightShadow {
     this.#shadowDepthRT.depthTexture.magFilter = THREE.NearestFilter
     this.#shadowDepthRT.depthTexture.name = 'RectAreaLightShadow.shadowMapDepth'
     this.#shadowDepthRT.texture.name = 'RectAreaLightShadow.shadowDepth'
+    this.#shadowPeelRT = new THREE.RenderTarget(this.#mapSize, this.#mapSize, {
+      format: THREE.RedFormat,
+      type: THREE.UnsignedByteType,
+      depthTexture: new THREE.DepthTexture(this.#mapSize, this.#mapSize),
+    })
+    this.#shadowPeelRT.depthTexture.compareFunction = null
+    this.#shadowPeelRT.depthTexture.minFilter = THREE.NearestFilter
+    this.#shadowPeelRT.depthTexture.magFilter = THREE.NearestFilter
+    this.#shadowPeelRT.depthTexture.name = 'RectAreaLightShadow.shadowMapSecondLayer'
+    this.#shadowPeelRT.texture.name = 'RectAreaLightShadow.shadowSecondLayer'
+    this.#shadowBackRT = new THREE.RenderTarget(this.#mapSize, this.#mapSize, {
+      format: THREE.RedFormat,
+      type: THREE.UnsignedByteType,
+      depthTexture: new THREE.DepthTexture(this.#mapSize, this.#mapSize),
+    })
+    this.#shadowBackRT.depthTexture.compareFunction = null
+    this.#shadowBackRT.depthTexture.minFilter = THREE.NearestFilter
+    this.#shadowBackRT.depthTexture.magFilter = THREE.NearestFilter
+    this.#shadowBackRT.depthTexture.name = 'RectAreaLightShadow.shadowMapBackFaces'
+    this.#shadowBackRT.texture.name = 'RectAreaLightShadow.shadowBackFaces'
+    // The shadow map's depth is A − B / w at distance w along the light's axis: A and B from the planes it was drawn
+    // with, set with each draw.
+    this.#depthANode = uniform(opts.far / (opts.far - opts.near))
+    this.#depthBNode = uniform((opts.far * opts.near) / (opts.far - opts.near))
+    this.#allocateSpanPyramid()
 
     // The main camera's prepass: depth, and with `motionVectors` the RGBA16F motion the temporal resolve reprojects
     // by. At the mask's resolution with `referenceDepth: 'fragment'`, else the drawing buffer's, where the upsample
@@ -970,6 +1101,17 @@ export class RectAreaLightShadow {
     // that re-keys one pass's render objects for a changed source leaves the other's alone.
     this.#depthMaterial = makeDepthMaterial('RectAreaLightShadow.depth')
     this.#shadowDepthMaterial = makeDepthMaterial('RectAreaLightShadow.shadowDepth')
+    this.#shadowBackMaterial = makeDepthMaterial('RectAreaLightShadow.shadowBackFaces')
+    this.#shadowBackMaterial.side = THREE.BackSide
+    // Keeps only what lies past the first layer, by the first layer's depth under the same texel.
+    this.#shadowPeelMaterial = makeDepthMaterial('RectAreaLightShadow.shadowSecondLayer')
+    {
+      const near = reference('near', 'float', this.shadowCamera).setGroup(renderGroup)
+      const far = reference('far', 'float', this.shadowCamera).setGroup(renderGroup)
+      const first = textureNode(this.#shadowDepthRT.depthTexture).sample(screenUV).setUpdateMatrix(false).r
+      const firstLinear = near.mul(far).div(far.sub(first.mul(far.sub(near))))
+      this.#shadowPeelMaterial.maskNode = positionView.z.negate().greaterThan(firstLinear.add(PEEL_GAP))
+    }
 
     this.#shadowFactorMaterial = new THREE.NodeMaterial()
     this.#shadowFactorMaterial.depthWrite = false
@@ -990,6 +1132,8 @@ export class RectAreaLightShadow {
     // `setSize()` these targets: it REPLACES them, so a binding captured at
     // build time would survive as a handle to a disposed texture.
     this.#historyReadNode = textureNode(this.#fallbackTexture)
+    // Last frame's resolved history, for the factor pass to read each texel's length from.
+    this.#lastHistoryNode = textureNode(this.#fallbackTexture)
     this.#factorReadNode = textureNode(this.#fallbackTexture)
 
     this.#buildShadowFactorMaterial()
@@ -1015,7 +1159,16 @@ export class RectAreaLightShadow {
   // `Math.random` before the blue-noise tile.
   #baseColorNode
   #lightSamples
-  #rayMarchSteps
+  // The casters' depth spans, every level's above the texels and the texels' up to MAX_SPAN_TEXELS_SIDE
+  // (`pyramidOffsetOf`): per cell (nearest first-layer front, farthest first-layer back, nearest second-layer front,
+  // farthest second-layer back), as the map stores depth.
+  #spanPyramid = null
+  #spanPyramidNode = null
+  #spanPyramidSide = 0
+  #spanPyramidLevels = 0
+  #spanPyramidNodes = []
+  #depthANode
+  #depthBNode
   #blurIterations
   #blurEnabled
   #noiseType
@@ -1023,11 +1176,14 @@ export class RectAreaLightShadow {
   #ownsBlueNoise = false
   #blueNoiseSize
   #mapSize
+  #shadowMapSizeNode
   #bias
   #normalBias
   #resolutionScale
   #casterBoundsMargin
   #casterBounds = new THREE.Box3()
+  // The boxes the shadow camera is fitted to.
+  #fitBoxes = []
   #casterBoxes = []
   #casterBoundsMinNode
   #casterBoundsMaxNode
@@ -1038,6 +1194,11 @@ export class RectAreaLightShadow {
   // `mergeCasterBoxes`' output, and one Box3 per slot for `casterBoxes`, reused frame to frame.
   #slots = []
   #slotBoxes = Array.from({ length: MAX_CASTER_BOXES }, () => new THREE.Box3())
+  #movingMinNode
+  #movingMaxNode
+  #movingCountNode
+  #movingEntries = []
+  #movingSlots = []
   // The frame's caster entries, drawn from a pool.
   #entries = []
   #entryPool = []
@@ -1053,19 +1214,21 @@ export class RectAreaLightShadow {
   // Visible skinned, instanced and batched casters three would cull by a cached sphere: drawn unculled into the
   // shadow map.
   #unculled = []
-  #receiverBounds = new THREE.Box3()
-  #gatherReceivers = false
   // Whether this frame's factor pass writes the dynamic flag.
   #flagging = false
   #warnedStale = new WeakSet()
   #noiseFrameJitter
   #noiseOffsetNode
+  // The motion samples' own R2 stream, half a period from the first one's.
+  #motionNoiseOffsetNode
+  #motionLightSamples
   #frame = 0
   #temporalAccumulation
   #prevViewProjNode
   #prevViewNode
   #historyRTs
   #historyReadNode
+  #lastHistoryNode
   #factorReadNode
   #historyPing = 0
   #historyNeedsClear = true
@@ -1093,6 +1256,8 @@ export class RectAreaLightShadow {
   #rankOrder = new Int32Array(MAX_CASTER_BOXES)
   // The dynamic history length of the last frame that had a moving caster: the flag's memory lasts a multiple of it.
   #lastDynamicLength = 1
+  // The clip box's least half-width: one light sample's share of the visibility.
+  #clipFloorNode
   #shortHistoryLengthNode
   #shortHistorySlopeNode
   #shortHistoryBlurScaleNode
@@ -1109,6 +1274,12 @@ export class RectAreaLightShadow {
   #maskSizeNode
 
   #shadowDepthRT
+  // The shadow map's second layer: the nearest caster surface past the first one.
+  #shadowPeelRT
+  #shadowMapLayers
+  // The casters' nearest back faces, for their thickness.
+  #shadowBackRT
+  #casterThickness
   #prepassRT
   #factorRTs
   // The factor pass's own target while a 'raw' debug node exists, so the blur never overwrites it.
@@ -1127,6 +1298,8 @@ export class RectAreaLightShadow {
 
   #depthMaterial
   #shadowDepthMaterial
+  #shadowPeelMaterial
+  #shadowBackMaterial
   #shadowFactorMaterial
   #blurMaterial
 
@@ -1165,6 +1338,18 @@ export class RectAreaLightShadow {
     object.onAfterShadow(renderer, object, camera, this.shadowCamera, geometry, override, group)
   }
 
+  // `#castersOnly` for the back-face map: the override's BackSide kept, which renderObjectWithSourceAlpha() would
+  // replace with the source's side. Cut-out sources draw solid here.
+  #castersBackOnly = (object, scene, camera, geometry, material, group, lightsNode, clippingContext, passId) => {
+    if (object.castShadow !== true) return
+    if (object.isMesh !== true) return
+    const renderer = this.#renderer
+    const override = scene.overrideMaterial
+    object.onBeforeShadow(renderer, object, camera, this.shadowCamera, geometry, override, group)
+    renderer.renderObject(object, scene, camera, geometry, material, group, lightsNode, clippingContext, passId)
+    object.onAfterShadow(renderer, object, camera, this.shadowCamera, geometry, override, group)
+  }
+
   // Traversal callback of `#updateCasters`.
   #visitObject = (object) => {
     if (
@@ -1173,9 +1358,6 @@ export class RectAreaLightShadow {
       object.geometry
     ) {
       this.#addCaster(object)
-    }
-    if (this.#gatherReceivers && object.receiveShadow === true && object.isMesh === true) {
-      this.#expandBy(this.#receiverBounds, object)
     }
   }
 
@@ -1263,8 +1445,10 @@ export class RectAreaLightShadow {
   get rayBias() {
     return this.rayBiasNode.value
   }
+  // Baked into the span pyramid: a change redraws the map.
   set rayBias(v) {
     this.rayBiasNode.value = v
+    this.#depthDirty = true
   }
 
   get blurIterations() {
@@ -1336,7 +1520,7 @@ export class RectAreaLightShadow {
     return this.#casterBounds
   }
 
-  // The slots the march was clipped to on the last frame, margin included: up to `maxCasterBoxes` Box3s, none while
+  // The slots the trace was clipped to on the last frame, margin included: up to `maxCasterBoxes` Box3s, none while
   // no caster is visible. Read-only, updated in place by `render()`.
   get casterBoxes() {
     return this.#casterBoxes
@@ -1351,13 +1535,6 @@ export class RectAreaLightShadow {
    */
   isCasterBoxDynamic(index) {
     return index >= 0 && index < this.#casterBoxes.length && this.#slots[index].dynamic === true
-  }
-
-  get marchJitterAmplitude() {
-    return this.marchJitterAmplitudeNode.value
-  }
-  set marchJitterAmplitude(v) {
-    this.marchJitterAmplitudeNode.value = v
   }
 
   get temporalAccumulation() {
@@ -1413,7 +1590,10 @@ export class RectAreaLightShadow {
     // Park the sequence back at its authored phase, so toggling off is an
     // exact return to the un-jittered mask rather than a freeze on whatever
     // frame happened to be current.
-    if (!this.#noiseFrameJitter) this.#noiseOffsetNode.value.set(0, 0)
+    if (!this.#noiseFrameJitter) {
+      this.#noiseOffsetNode.value.set(0, 0)
+      this.#motionNoiseOffsetNode.value.set(0.5, 0.5)
+    }
   }
 
   // Live: `render()` re-allocates the mask targets when the derived size
@@ -1475,12 +1655,23 @@ export class RectAreaLightShadow {
     const s = size | 0
     if (s === this.#mapSize) return
     this.#mapSize = s
-    this.#shadowDepthRT.setSize(s, s)
-    if (this.#shadowDepthRT.depthTexture) {
-      this.#shadowDepthRT.depthTexture.image.width = s
-      this.#shadowDepthRT.depthTexture.image.height = s
-      this.#shadowDepthRT.depthTexture.dispose()
+    this.#shadowMapSizeNode.value = s
+    for (const rt of [this.#shadowDepthRT, this.#shadowPeelRT, this.#shadowBackRT]) {
+      rt.setSize(s, s)
+      rt.depthTexture.image.width = s
+      rt.depthTexture.image.height = s
+      rt.depthTexture.dispose()
     }
+    // The pyramid's layout and the trace's texel grid are baked: both rebuild. Frames in flight may still read the old
+    // pyramid, so it is freed once they are done.
+    const old = this.#spanPyramid
+    this.#allocateSpanPyramid()
+    if (old !== this.#spanPyramid) {
+      const device = this.#renderer?.backend?.device
+      if (device?.queue?.onSubmittedWorkDone) device.queue.onSubmittedWorkDone().then(() => old.dispose())
+      else old.dispose()
+    }
+    this.#rebuildShadowFactorMaterial()
     this.#depthDirty = true
   }
 
@@ -1492,19 +1683,20 @@ export class RectAreaLightShadow {
     const n = Math.max(1, Math.round(v) || 1)
     if (n === this.#lightSamples) return
     this.#lightSamples = n
+    this.#clipFloorNode.value = 1 / n
     this.#rebuildShadowFactorMaterial()
     this.#historyNeedsClear = true
   }
 
-  get rayMarchSteps() {
-    return this.#rayMarchSteps
+  // Baked into the factor pass: a change rebuilds its material.
+  get motionLightSamples() {
+    return this.#motionLightSamples
   }
-  set rayMarchSteps(v) {
+  set motionLightSamples(v) {
     const n = Math.max(1, Math.round(v) || 1)
-    if (n === this.#rayMarchSteps) return
-    this.#rayMarchSteps = n
+    if (n === this.#motionLightSamples) return
+    this.#motionLightSamples = n
     this.#rebuildShadowFactorMaterial()
-    this.#historyNeedsClear = true
   }
 
   get noiseType() {
@@ -1522,6 +1714,41 @@ export class RectAreaLightShadow {
 
   // 1 to 8, baked into the factor pass: a change rebuilds it, and the slots it tests grow again from 1 as the casters
   // need them.
+  // The span pyramid and the factor pass bake whether they read the back faces: a change rebuilds both.
+  get casterThickness() {
+    return this.#casterThickness
+  }
+  set casterThickness(v) {
+    const next = pickOption('casterThickness', v, CASTER_THICKNESSES)
+    if (next === this.#casterThickness) return
+    this.#casterThickness = next
+    this.#buildSpanPyramid()
+    this.#rebuildShadowFactorMaterial()
+    this.#depthDirty = true
+  }
+
+  get minCasterThickness() {
+    return this.minCasterThicknessNode.value
+  }
+  // Baked into the span pyramid: a change redraws the map.
+  set minCasterThickness(v) {
+    this.minCasterThicknessNode.value = v
+    this.#depthDirty = true
+  }
+
+  // The span pyramid and the factor pass bake whether they read the second layer: a change rebuilds both.
+  get shadowMapLayers() {
+    return this.#shadowMapLayers
+  }
+  set shadowMapLayers(v) {
+    const n = clampLayers(v)
+    if (n === this.#shadowMapLayers) return
+    this.#shadowMapLayers = n
+    this.#buildSpanPyramid()
+    this.#rebuildShadowFactorMaterial()
+    this.#depthDirty = true
+  }
+
   get maxCasterBoxes() {
     return this.#maxCasterBoxes
   }
@@ -1543,9 +1770,8 @@ export class RectAreaLightShadow {
     this.#shadowMapAutoUpdate = !!v
   }
 
-  // Fit the shadow camera every frame: to `casterBounds` while `clipCasterBounds` is on, else to the casters and the
-  // visible `receiveShadow` meshes, since an unclipped march stops at the first probe outside the frustum. Overrides
-  // `fitShadowCamera()`, `fov`, `near` and `far`.
+  // Fit the shadow camera to the casters' boxes every frame: the trace keeps to its frustum, which then holds every
+  // caster. Overrides `fitShadowCamera()`, `fov`, `near` and `far`.
   get autoFitShadowCamera() {
     return this.#autoFitShadowCamera
   }
@@ -1791,6 +2017,8 @@ export class RectAreaLightShadow {
     if (this.#noiseFrameJitter) {
       const n = this.#frame * this.#lightSamples
       this.#noiseOffsetNode.value.set((PHI1 * n) % 1, (PHI2 * n) % 1)
+      const m = this.#frame * Math.max(0, this.#motionLightSamples - this.#lightSamples)
+      this.#motionNoiseOffsetNode.value.set((PHI1 * m + 0.5) % 1, (PHI2 * m + 0.5) % 1)
     }
 
     // Nothing casts: the mask is 1 and the history restarts with the next caster.
@@ -1832,6 +2060,9 @@ export class RectAreaLightShadow {
 
       // ── 2. Shadow factor pass, at resolutionScale. ──
       const factorRT = this.#rawFactorRT ?? this.#factorRTs[0]
+      this.#lastHistoryNode.value = this.#temporalAccumulation
+        ? this.#historyRTs[1 - this.#historyPing].texture
+        : this.#fallbackTexture
       renderer.setRenderTarget(factorRT)
       _quadMesh.material = this.#shadowFactorMaterial
       _quadMesh.name = 'RectAreaLightShadow.shadowQuad'
@@ -1938,6 +2169,20 @@ export class RectAreaLightShadow {
     try {
       renderer.setRenderTarget(this.#shadowDepthRT)
       await this.#compilePass(renderer, scene, this.shadowCamera, this.#shadowDepthMaterial, true)
+      if (this.#shadowMapLayers > 1) {
+        renderer.setRenderTarget(this.#shadowPeelRT)
+        await this.#compilePass(renderer, scene, this.shadowCamera, this.#shadowPeelMaterial, true)
+      }
+      if (this.#casterThickness === 'backFaces') {
+        renderer.setRenderTarget(this.#shadowBackRT)
+        scene.overrideMaterial = this.#shadowBackMaterial
+        try {
+          await renderer.compileAsync(scene, this.shadowCamera)
+        } finally {
+          scene.overrideMaterial = null
+        }
+      }
+      await renderer.compileComputeAsync(this.#spanPyramidNodes)
       renderer.setRenderTarget(this.#prepassRT)
       const layers = camera.layers.mask
       if (this.prepassLayers != null) camera.layers.mask = this.prepassLayers.mask
@@ -2132,11 +2377,13 @@ export class RectAreaLightShadow {
     // never uses a stale box.
     this.#updateCasters(scene)
 
+    // Each caster's own box, not the slots' union: the trace keeps to the map, so a slot's empty corners needn't be in
+    // it.
     if (this.#autoFitShadowCamera && this.info.slotCount > 0) {
-      const box = this.clipCasterBounds
-        ? this.#casterBounds
-        : _fitBox.copy(this.#casterBounds).union(this.#receiverBounds)
-      if (fitPerspectiveToBox(this.shadowCamera, box, this.#shadowFitPadding)) this.#depthDirty = true
+      const boxes = this.#fitBoxes
+      boxes.length = 0
+      for (const entry of this.#entries) boxes.push(entry.box)
+      if (fitPerspectiveToBoxes(this.shadowCamera, boxes, this.#shadowFitPadding)) this.#depthDirty = true
     }
   }
 
@@ -2198,6 +2445,8 @@ export class RectAreaLightShadow {
       this.shadowCamera.parent.remove(this.shadowCamera)
     }
     this.#shadowDepthRT.dispose()
+    this.#shadowPeelRT.dispose()
+    this.#shadowBackRT.dispose()
     this.#prepassRT.dispose()
     this.#factorRTs[0].dispose()
     this.#factorRTs[1].dispose()
@@ -2210,11 +2459,15 @@ export class RectAreaLightShadow {
     this.#longHistoryTexture.dispose()
     this.#depthMaterial.dispose()
     this.#shadowDepthMaterial.dispose()
+    this.#shadowPeelMaterial.dispose()
+    this.#shadowBackMaterial.dispose()
     this.#motionMaterial?.dispose()
     this.#motionHistory.dispose()
     this.#shadowFactorMaterial.dispose()
     this.#blurMaterial.dispose()
     this.#temporalMaterial.dispose()
+    for (const node of this.#spanPyramidNodes) node.dispose()
+    this.#spanPyramid.dispose()
     // Three frees a storage buffer only with a geometry, and the resolve alone binds this one.
     for (const { backend, info } of this.#renderers) {
       if (backend?.has?.(this.#dynamicLengths) && backend.get(this.#dynamicLengths).buffer) {
@@ -2249,6 +2502,9 @@ export class RectAreaLightShadow {
     } else if (tile.image.height !== width) {
       warn(`is ${width}×${tile.image.height}, but it is read as a square tile.`)
     }
+    if (tile.format === THREE.RedFormat) {
+      warn('needs two channels of noise, in red and green: it has red alone.')
+    }
     if (tile.wrapS !== THREE.RepeatWrapping || tile.wrapT !== THREE.RepeatWrapping) {
       warn('needs RepeatWrapping on both axes: it tiles the screen.')
     }
@@ -2257,7 +2513,7 @@ export class RectAreaLightShadow {
     }
   }
 
-  // The factor pass bakes `lightSamples`, `rayMarchSteps` and its slot layout.
+  // The factor pass bakes `lightSamples`, `mapSize`, the layers it reads and its slot layout.
   #rebuildShadowFactorMaterial() {
     this.#buildShadowFactorMaterial()
     this.#shadowFactorMaterial.needsUpdate = true
@@ -2302,7 +2558,7 @@ export class RectAreaLightShadow {
     this.info.dynamicMemoryLength = 0
   }
 
-  // The frame's casters, packed into the slots the march clips to: each visible caster's box (its live pose with
+  // The frame's casters, packed into the slots the trace clips to: each visible caster's box (its live pose with
   // `animatedBounds`) and how far it moved since last frame; on a frame that writes the dynamic flag, a moving
   // caster's previous pose and the last box of a caster that vanished, which the flag alone needs. Then the slot and
   // union uniforms, the slots the factor pass compiles, the dynamic history's length and memory, and `info`. Not
@@ -2316,8 +2572,6 @@ export class RectAreaLightShadow {
     this.#entries.length = 0
     this.#seen.length = 0
     this.#unculled.length = 0
-    this.#gatherReceivers = this.#autoFitShadowCamera && !this.clipCasterBounds
-    this.#receiverBounds.makeEmpty()
     scene.traverseVisible(this.#visitObject)
 
     // A caster seen last frame and missing now leaves its last box for one frame: where its shadow was.
@@ -2367,25 +2621,34 @@ export class RectAreaLightShadow {
       this.#rebuildShadowFactorMaterial()
     }
 
-    // Where the factor pass writes the flag, the moving slots ranked by speed, 1 for the slowest: a slot's max.w is its
-    // rank, the factor pass flags each texel with the highest rank its rays crossed, and the resolve holds a flagged
-    // texel to the history length of that rank's slot, the fastest it crossed, from the table.
-    const order = this.#rankOrder
-    const lengths = this.#dynamicLengths.array
+    // Where the factor pass writes the flag, the moving casters' own boxes, merged only with one another and ranked by
+    // speed, 1 for the slowest: a box's max.w is its rank, the factor pass flags each texel with the highest rank its
+    // rays crossed, and the resolve holds a flagged texel to the history length of that rank's box, the fastest it
+    // crossed, from the table. A slot would also flag the still casters packed with a moving one.
     let ranked = 0
     if (this.#flagging) {
-      for (let i = 0; i < count; i++) {
-        const { dynamic, speed } = this.#slots[i]
-        if (!dynamic) continue
-        let k = ranked++
-        for (; k > 0 && this.#slots[order[k - 1]].speed > speed; k--) order[k] = order[k - 1]
-        order[k] = i
-      }
+      const entries = this.#movingEntries
+      entries.length = 0
+      for (const entry of this.#entries) if (entry.dynamic && !entry.box.isEmpty()) entries.push(entry)
+      ranked = entries.length === 0 ? 0 : mergeCasterBoxes(entries, MAX_MOVING_BOXES, this.#movingSlots)
+    }
+    const order = this.#rankOrder
+    const lengths = this.#dynamicLengths.array
+    const movingMin = this.#movingMinNode.array
+    const movingMax = this.#movingMaxNode.array
+    for (let i = 0; i < ranked; i++) {
+      const { speed } = this.#movingSlots[i]
+      let k = i
+      for (; k > 0 && this.#movingSlots[order[k - 1]].speed > speed; k--) order[k] = order[k - 1]
+      order[k] = i
     }
     for (let r = 0; r < ranked; r++) {
-      slotMax[order[r]].w = r + 1
-      lengths[r + 1] = dynamicLengthOf(this.#slots[order[r]].speed, tolerance, historyMaxLength)
+      const { box, speed } = this.#movingSlots[order[r]]
+      movingMin[r].set(box.min.x, box.min.y, box.min.z, 1)
+      movingMax[r].set(box.max.x, box.max.y, box.max.z, r + 1)
+      lengths[r + 1] = dynamicLengthOf(speed, tolerance, historyMaxLength)
     }
+    this.#movingCountNode.value = ranked
     if (ranked > 0) this.#dynamicLengths.needsUpdate = true
 
     // A remembered texel keeps the L of the fastest slot of all. The flag's memory lasts dynamicMemory × the last
@@ -2640,10 +2903,132 @@ export class RectAreaLightShadow {
       renderer.setClearColor(0x000000, 1)
       renderer.setRenderTarget(this.#shadowDepthRT)
       renderer.render(scene, this.shadowCamera)
+      if (this.#shadowMapLayers > 1) {
+        scene.overrideMaterial = this.#shadowPeelMaterial
+        renderer.setRenderTarget(this.#shadowPeelRT)
+        renderer.render(scene, this.shadowCamera)
+      }
+      if (this.#casterThickness === 'backFaces') {
+        scene.overrideMaterial = this.#shadowBackMaterial
+        renderer.setRenderObjectFunction(this.#castersBackOnly)
+        renderer.setRenderTarget(this.#shadowBackRT)
+        renderer.render(scene, this.shadowCamera)
+      }
       renderer.setRenderObjectFunction(null)
       scene.overrideMaterial = null
     } finally {
       for (const mesh of unculled) mesh.frustumCulled = true
+    }
+    const { near, far } = this.shadowCamera
+    this.#depthANode.value = far / (far - near)
+    this.#depthBNode.value = (far * near) / (far - near)
+    renderer.compute(this.#spanPyramidNodes)
+  }
+
+  // The span pyramid's buffer, sized for `mapSize` and kept while its side holds, and the passes that fill it.
+  #allocateSpanPyramid() {
+    const side = pyramidSideOf(this.#mapSize)
+    if (side !== this.#spanPyramidSide) {
+      const levels = pyramidLevelsOf(side)
+      const cells = pyramidOffsetOf(side, levels + 1)
+      this.#spanPyramid = new THREE.StorageBufferAttribute(new Float32Array(cells * 4), 4)
+      this.#spanPyramid.name = 'RectAreaLightShadow.spanPyramid'
+      this.#spanPyramidNode = storage(this.#spanPyramid, 'vec4', cells).toReadOnly()
+      this.#spanPyramidSide = side
+      this.#spanPyramidLevels = levels
+    }
+    this.#buildSpanPyramid()
+  }
+
+  // One dispatch per level above the texels, in one compute pass: level 1's also writes the texels' spans it merges,
+  // where the pyramid keeps them, each level above merges the one below. Bakes `mapSize`, `shadowMapLayers` and
+  // `casterThickness`.
+  #buildSpanPyramid() {
+    for (const node of this.#spanPyramidNodes) node.dispose()
+    const side = this.#spanPyramidSide
+    const size = this.#mapSize
+    const pyramid = storage(this.#spanPyramid, 'vec4', pyramidOffsetOf(side, this.#spanPyramidLevels + 1))
+    const texelSpans = this.#texelSpans()
+    const empty = vec4(EMPTY_DEPTH, -EMPTY_DEPTH, EMPTY_DEPTH, -EMPTY_DEPTH)
+    const merge = (a, b) => vec4(min(a.x, b.x), max(a.y, b.y), min(a.z, b.z), max(a.w, b.w))
+    this.#spanPyramidNodes = []
+    for (let m = 1; m <= this.#spanPyramidLevels; m++) {
+      const width = side >> m
+      const offset = pyramidOffsetOf(side, m)
+      const below = side >> (m - 1)
+      const belowOffset = pyramidOffsetOf(side, m - 1)
+      const node = Fn(() => {
+        const i = int(instanceIndex)
+        const x = i.mod(width)
+        const y = i.div(width)
+        const child = (dx, dy) => {
+          const tx = x.mul(2).add(dx)
+          const ty = y.mul(2).add(dy)
+          const at = ty.mul(below).add(tx).add(belowOffset)
+          if (m > 1) return pyramid.element(at)
+          // Past a map narrower than the pyramid: no caster.
+          const narrower = size !== side
+          const texel = narrower ? ivec2(tx.min(size - 1), ty.min(size - 1)) : ivec2(tx, ty)
+          const inside = tx.lessThan(size).and(ty.lessThan(size))
+          const spans = (narrower ? inside.select(texelSpans(texel), empty) : texelSpans(texel)).toVar()
+          if (side <= MAX_SPAN_TEXELS_SIDE) pyramid.element(at).assign(spans)
+          return spans
+        }
+        pyramid.element(i.add(offset)).assign(merge(merge(child(0, 0), child(1, 0)), merge(child(0, 1), child(1, 1))))
+      })().compute(width * width)
+      node.name = `RectAreaLightShadow.spanPyramid${m}`
+      this.#spanPyramidNodes.push(node)
+    }
+  }
+
+  // The casters' depth spans in one shadow-map texel, as the map stores depth: raw = A − B / w, with w the distance
+  // along the light's axis and A, B from the shadow camera's planes (`#depthANode`, `#depthBNode`). (First layer's
+  // front, its back, second layer's front, its back), each pair (EMPTY_DEPTH, −EMPTY_DEPTH) where its layer holds no
+  // caster. A first-layer caster reaches its own nearest back face, at least `minCasterThickness` on, or `rayBias`
+  // without one; a second-layer caster `rayBias`.
+  #texelSpans() {
+    const depthNode = textureNode(this.#shadowDepthRT.depthTexture)
+    const peelNode = this.#shadowMapLayers > 1 ? textureNode(this.#shadowPeelRT.depthTexture) : null
+    const backNode = this.#casterThickness === 'backFaces' ? textureNode(this.#shadowBackRT.depthTexture) : null
+    const rayBias = this.rayBiasNode
+    const minThickness = this.minCasterThicknessNode
+    const depthA = this.#depthANode
+    const depthB = this.#depthBNode
+    // The raw depth `distance` metres behind raw depth `raw`.
+    const behind = (raw, distance) => {
+      const gap = depthA.sub(raw)
+      return depthA.sub(depthB.mul(gap).div(depthB.add(distance.mul(gap))))
+    }
+    const none = float(EMPTY_DEPTH)
+    return (texel) => {
+      const spans = vec4(none, none.negate(), none, none.negate()).toVar()
+      const front = depthNode.load(texel).setUpdateMatrix(false).r.toVar()
+      // A cleared texel holds no caster, in either layer: its other layers go unread.
+      If(front.lessThan(1), () => {
+        const back = behind(front, rayBias).toVar()
+        let peel = null
+        let peelThere = null
+        if (peelNode !== null) {
+          peel = peelNode.load(texel).setUpdateMatrix(false).r.toVar()
+          peelThere = peel.lessThan(1)
+        }
+        if (backNode !== null) {
+          // A back face past the second layer's front belongs to another caster.
+          const backFace = backNode.load(texel).setUpdateMatrix(false).r
+          let own = backFace.lessThan(1).and(backFace.greaterThanEqual(front))
+          if (peel !== null) own = own.and(peelThere.not().or(backFace.lessThanEqual(peel)))
+          back.assign(own.select(max(backFace, behind(front, minThickness)), back))
+        }
+        spans.assign(
+          vec4(
+            front,
+            back,
+            peel === null ? none : peelThere.select(peel, none),
+            peel === null ? none.negate() : peelThere.select(behind(peel, rayBias), none.negate()),
+          ),
+        )
+      })
+      return spans
     }
   }
 
@@ -2661,7 +3046,10 @@ export class RectAreaLightShadow {
   // rejecting a tap costs no extra fetch. The centre reference depth is the
   // shaded fragment's own ('fragment'), which also gives each surface of an
   // MSAA edge pixel its own mask and holds under a jittered beauty, or the
-  // full-resolution prepass's ('prepass'), which a post pass needs.
+  // full-resolution prepass's ('prepass'), which a post pass needs. With the
+  // fragment's own depth, a tap also counts only as far as it lies on the
+  // fragment's plane: beside a contact, the receiver lies as near in depth as
+  // the caster standing on it.
   #buildUpsampleNode() {
     const maskNode = this.#factorForLightNode
     const prepassDepthNode = this.#referenceDepth === 'prepass' ? textureNode(this.#prepassRT.depthTexture) : null
@@ -2670,9 +3058,23 @@ export class RectAreaLightShadow {
     const sigma = this.upsampleDepthBiasNode
     const mainNearU = this.#mainCameraNearNode
     const mainFarU = this.#mainCameraFarNode
+    const projInvU = this.#mainCameraProjMatrixInverse
 
     return Fn(() => {
       const linearize = (d) => mainNearU.mul(mainFarU).div(mainFarU.sub(d.mul(mainFarU.sub(mainNearU))))
+      // The plane from the fragment's geometric normal. The view ray through a tap, at unit depth, is the fragment's
+      // plus the screen offset times the ray's change across the screen.
+      const onPlane = prepassDepthNode === null
+      const planeSum = float(0).toVar()
+      const planeW = float(0).toVar()
+      let rayFacing = null
+      let rayFacingStep = null
+      let pointFacing = null
+      if (onPlane) {
+        rayFacing = normalViewGeometry.dot(positionView.div(positionView.z.negate())).toVar()
+        rayFacingStep = normalViewGeometry.xy.mul(vec2(projInvU.element(0).x, projInvU.element(1).y.negate()).mul(2)).toVar()
+        pointFacing = normalViewGeometry.dot(positionView).toVar()
+      }
 
       const uvFull = screenUV
       const centerDepth =
@@ -2698,6 +3100,13 @@ export class RectAreaLightShadow {
           const w = bilinear.mul(exp(abs(tap.g.sub(centerDepth)).mul(sigma).negate()))
           sum.addAssign(tap.r.mul(w))
           wSum.addAssign(w)
+          if (onPlane) {
+            const tapFacing = rayFacing.add(rayFacingStep.dot(tapUV.sub(uvFull)))
+            const offPlane = abs(tapFacing.mul(tap.g).sub(pointFacing))
+            const wp = w.mul(exp(offPlane.div(centerDepth.mul(PLANE_DEPTH_TOLERANCE)).negate()))
+            planeSum.addAssign(tap.r.mul(wp))
+            planeW.addAssign(wp)
+          }
           fallback.addAssign(tap.r.mul(bilinear))
           fallbackW.addAssign(bilinear)
         }
@@ -2707,38 +3116,46 @@ export class RectAreaLightShadow {
       // a one-pixel sliver of geometry, typically) — fall back to plain
       // bilinear rather than returning 0 and punching a black hole.
       const ok = wSum.greaterThan(1e-4)
-      return ok.select(sum.div(wSum), fallback.div(max(fallbackW, float(1e-4)))).clamp(0, 1)
+      const result = ok.select(sum.div(wSum), fallback.div(max(fallbackW, float(1e-4))))
+      // No tap on the fragment's plane (a normal that bends off its geometry): the depth weights alone.
+      if (onPlane) return planeW.greaterThan(1e-4).select(planeSum.div(planeW), result).clamp(0, 1)
+      return result.clamp(0, 1)
     })()
   }
 
-  // The estimator, with each ray projected into clip space once per light sample and interpolated there, rather than
-  // transforming three world-space points per step.
+  // The estimator: each ray's segment projected into the shadow map once, then traced through the span pyramid.
   #buildShadowFactorMaterial() {
     const lightSamples = this.#lightSamples
-    const rayMarchSteps = this.#rayMarchSteps
     const noiseType = this.#noiseType
     const blueNoiseTexture = this.#blueNoiseTexture
     const blueNoiseSize = this.#blueNoiseSize
     const rayStartOffsetU = this.rayStartOffsetNode
+    const maskSize = this.#maskSizeNode
+    const shadowMapSizeU = this.#shadowMapSizeNode
+    const selfFrontNode = textureNode(this.#shadowDepthRT.depthTexture)
+    const selfPeelNode = this.#shadowMapLayers > 1 ? textureNode(this.#shadowPeelRT.depthTexture) : null
     const rayLengthU = this.rayLengthNode
-    const rayBiasU = this.rayBiasNode
     const clipBoundsU = this.clipCasterBoundsNode
     const boundsMinU = this.#casterBoundsMinNode
     const boundsMaxU = this.#casterBoundsMaxNode
-    const marchJitterU = this.marchJitterAmplitudeNode
     const noiseOffsetU = this.#noiseOffsetNode
+    const motionNoiseOffsetU = this.#motionNoiseOffsetNode
+    const motionLightSamples = this.#motionLightSamples
     const lightRef = this.light
     const shadowCamera = this.shadowCamera
     const mainProjInv = this.#mainCameraProjMatrixInverse
     const mainWorld = this.#mainCameraWorldMatrix
     const mainNearU = this.#mainCameraNearNode
     const mainFarU = this.#mainCameraFarNode
-    const shadowDepthNode = textureNode(this.#shadowDepthRT.depthTexture)
+    const mapSize = this.#mapSize
+    const pyramidNode = this.#spanPyramidNode
+    const pyramidSide = this.#spanPyramidSide
+    const pyramidLevels = this.#spanPyramidLevels
     // The prepass's depth: each texel's own at the mask's resolution ('fragment'), else the drawing buffer's texel
     // under the texel's centre.
     const mainDepthNode = textureNode(this.#prepassRT.depthTexture)
-    // The dynamic flag, for the temporal resolve alone: the highest rank of the slots holding a moving caster that a
-    // ray crossed, in R above the visibility (RANK_STRIDE), and whether there was one, in G's sign. The blur and the
+    // The dynamic flag, for the temporal resolve alone: the highest rank of the moving casters' boxes that a ray
+    // crossed, in R above the visibility (RANK_STRIDE), and whether there was one, in G's sign. The blur and the
     // upsample read R as a visibility and G as a depth, so without the resolve both stay plain.
     const dynamicBit = this.#dynamicHistory && this.#temporalAccumulation
     // Build-time layout: each ray clipped to the hull of the caster slots it crosses, `slots` of them tested, or to
@@ -2748,6 +3165,11 @@ export class RectAreaLightShadow {
     const slots = this.#compiledSlots
     const slotMinU = this.#slotMinNode
     const slotMaxU = this.#slotMaxNode
+    const movingMinU = this.#movingMinNode
+    const movingMaxU = this.#movingMaxNode
+    const movingCountU = this.#movingCountNode
+    const lastHistoryNode = this.#lastHistoryNode
+    const motionNode = this.#motionVectors ? textureNode(this.#prepassRT.texture) : null
 
     const factor = Fn(() => {
       const uvNode = uv()
@@ -2774,45 +3196,135 @@ export class RectAreaLightShadow {
         const shadowProj = reference('projectionMatrix', 'mat4', shadowCamera).setGroup(renderGroup)
         const cameraNear = reference('near', 'float', shadowCamera).setGroup(renderGroup)
         const cameraFar = reference('far', 'float', shadowCamera).setGroup(renderGroup)
+        const shadowFov = reference('fov', 'float', shadowCamera).setGroup(renderGroup)
 
-        const linearize = (d) => cameraNear.mul(cameraFar).div(cameraFar.sub(d.mul(cameraFar.sub(cameraNear))))
+        // The receiver's normal, from the prepass's depth around it: on each axis the side whose next two texels better
+        // predict this one's inverse depth, which is linear along a plane, so a crease or an outline doesn't tilt it.
+        // Turned toward the camera.
+        const texel = vec2(1).div(maskSize).toVar()
+        const rawAt = (dx, dy) => mainDepthNode.sample(uvNode.add(texel.mul(vec2(dx, dy)))).r
+        const inverseOf = (raw) => mainFarU.sub(raw.mul(mainFarU.sub(mainNearU))).div(mainNearU.mul(mainFarU))
+        const centreInverse = float(1).div(mainLinear)
+        const tangent = (x, y) => {
+          const ahead = rawAt(x, y).toVar()
+          const behind = rawAt(-x, -y).toVar()
+          const aheadMiss = abs(inverseOf(ahead).mul(2).sub(inverseOf(rawAt(2 * x, 2 * y))).sub(centreInverse))
+          const behindMiss = abs(inverseOf(behind).mul(2).sub(inverseOf(rawAt(-2 * x, -2 * y))).sub(centreInverse))
+          const side = aheadMiss.lessThan(behindMiss).select(float(1), float(-1)).toVar()
+          const neighbour = getViewPosition(
+            uvNode.add(texel.mul(vec2(x, y)).mul(side)),
+            side.greaterThan(0).select(ahead, behind),
+            mainProjInv,
+          )
+          return neighbour.sub(viewPos).mul(side)
+        }
+        const viewNormal = cross(tangent(1, 0), tangent(0, 1)).normalize().toVar()
+        viewNormal.assign(viewNormal.dot(viewPos).greaterThan(0).select(viewNormal.negate(), viewNormal))
+        const normal = mainWorld.mul(vec4(viewNormal, 0)).xyz.toVar()
+        const lightCentre = lightMatrix.mul(vec4(0, 0, 0, 1)).xyz.toVar()
 
-        // A third tap, for the march phase. The void-and-cluster kernel is 7
-        // texels wide (sigma 1.5), so taps 45 and 51 texels apart on the 64
-        // torus cannot interact — measured pairwise correlation 0.0012.
+        // A surface the light grazes shadows itself in rows of dots: the map holds its depth at texel centres up to √½
+        // texel aside, nearer the light by up to that times the surface's slope as the light's centre sees it. A ray
+        // clears it once it has risen SELF_CLEARANCE_TEXELS texels × the sine of that slope off the surface.
+        const shadowPos = shadowView.mul(vec4(worldPos, 1)).xyz.toVar()
+        const texelSize = shadowPos.z.negate().mul(tan(shadowFov.mul(Math.PI / 360))).mul(2).div(shadowMapSizeU).toVar()
+        const centreFacing = normal.dot(lightCentre.sub(worldPos).normalize()).toVar()
+        const grazing = sqrt(float(1).sub(centreFacing.mul(centreFacing)).max(0)).toVar()
+        const selfRise = texelSize.mul(grazing).toVar()
+        // Only a receiver the map holds can shadow itself: one whose plane, on the lines from the shadow camera through
+        // texel centres, meets the depths stored there, in either layer, at its own texel and at one beside it along
+        // the plane's slope (where a caster stands on a receiver, the two meet at a single texel's centre); or one
+        // turned from the light's centre, or edge-on to it, which the map holds at its outline. A receiver the map
+        // doesn't hold, such as a floor that casts nothing, keeps `rayStartOffset`, so a thin caster's shadow on it
+        // starts at the caster.
+        // It matters only where a ray toward some corner of the light rises so little off the receiver that its
+        // clearance would start it past `rayStartOffset`.
+        const riseTo = (x, y) =>
+          normal.dot(lightMatrix.mul(vec4(lightWidth.mul(x), lightHeight.mul(y), 0, 1)).xyz.sub(worldPos).normalize())
+        const lowestRise = min(min(riseTo(-0.5, -0.5), riseTo(0.5, -0.5)), min(riseTo(-0.5, 0.5), riseTo(0.5, 0.5)))
+        const inMap = float(1).toVar()
+        If(selfRise.mul(SELF_CLEARANCE_TEXELS).greaterThan(rayStartOffsetU.mul(max(lowestRise, 0.05))), () => {
+          const shadowClip = shadowProj.mul(vec4(shadowPos, 1)).toVar()
+          const mapAt = vec2(shadowClip.x.div(shadowClip.w).add(1), float(1).sub(shadowClip.y.div(shadowClip.w)))
+            .mul(shadowMapSizeU.mul(0.5))
+            .floor()
+            .clamp(vec2(0), vec2(shadowMapSizeU.sub(1)))
+            .toVar()
+          const shadowNormal = shadowView.mul(vec4(normal, 0)).xyz.toVar()
+          const planeFacing = shadowNormal.dot(shadowPos).toVar()
+          // The plane's depth on the line through texel `at`'s centre.
+          const planeAt = (at) => {
+            const ndc = at.add(0.5).div(shadowMapSizeU.mul(0.5))
+            const through = vec3(
+              ndc.x.sub(1).add(shadowProj.element(2).x).div(shadowProj.element(0).x),
+              float(1).sub(ndc.y).add(shadowProj.element(2).y).div(shadowProj.element(1).y),
+              -1,
+            )
+            return planeFacing.div(shadowNormal.dot(through))
+          }
+          // The plane's depth across a texel grows as 1 / tan of the angle the light's centre meets it at.
+          const tolerance = texelSize
+            .mul(grazing.div(max(abs(centreFacing), 0.05)).mul(SELF_SLOPE_TOLERANCE).add(SELF_DEPTH_TOLERANCE))
+            .toVar()
+          const holdsAt = (at, depth) => {
+            const matches = (raw) => {
+              const stored = cameraNear.mul(cameraFar).div(cameraFar.sub(raw.mul(cameraFar.sub(cameraNear))))
+              return raw.lessThan(1).and(abs(stored.sub(depth)).lessThan(tolerance))
+            }
+            const texelCoord = ivec2(at)
+            let held = matches(selfFrontNode.load(texelCoord).setUpdateMatrix(false).r)
+            if (selfPeelNode !== null) held = held.or(matches(selfPeelNode.load(texelCoord).setUpdateMatrix(false).r))
+            return held
+          }
+          const ownDepth = planeAt(mapAt).toVar()
+          inMap.assign(0)
+          If(holdsAt(mapAt, ownDepth), () => {
+            const slopeX = abs(planeAt(mapAt.add(vec2(1, 0))).sub(ownDepth))
+            const alongX = slopeX.greaterThan(abs(planeAt(mapAt.add(vec2(0, 1))).sub(ownDepth)))
+            const stride = alongX.select(vec2(1, 0), vec2(0, 1)).toVar()
+            const last = vec2(shadowMapSizeU.sub(1))
+            const ahead = mapAt.add(stride).min(last).toVar()
+            const behind = mapAt.sub(stride).max(vec2(0)).toVar()
+            inMap.assign(holdsAt(ahead, planeAt(ahead)).or(holdsAt(behind, planeAt(behind))).select(float(1), float(0)))
+          })
+        })
+        inMap.assign(centreFacing.lessThan(SELF_EDGE_ON).select(float(1), inMap))
+        selfRise.mulAssign(inMap)
+
+        const depthA = this.#depthANode
+        const depthB = this.#depthBNode
+        const texelSpans = pyramidSide <= MAX_SPAN_TEXELS_SIDE ? null : this.#texelSpans()
+
         let baseNoise
-        let marchNoise
         if (noiseType === 'blue') {
-          const noiseUvA = screenCoordinate.xy.div(blueNoiseSize)
-          const noiseUvB = noiseUvA.add(vec2(0.5, 0.5))
-          const noiseUvC = noiseUvA.add(vec2(0.25, 0.75))
-          const n1 = textureNode(blueNoiseTexture, noiseUvA).r
-          const n2 = textureNode(blueNoiseTexture, noiseUvB).r
-          baseNoise = vec2(n1, n2)
-          marchNoise = textureNode(blueNoiseTexture, noiseUvC).r
+          const noiseUv = screenCoordinate.xy.div(blueNoiseSize)
+          baseNoise = textureNode(blueNoiseTexture, noiseUv).rg
         } else {
           const ign1 = interleavedGradientNoise(screenCoordinate.xy)
           const ign2 = interleavedGradientNoise(screenCoordinate.xy.yx.add(vec2(7.13, 13.71)))
           baseNoise = vec2(ign1, ign2)
-          marchNoise = interleavedGradientNoise(screenCoordinate.xy.add(vec2(3.71, 19.37)))
         }
 
         // Advanced once per frame (0 when `noiseFrameJitter` is off), so a
         // host's temporal AA integrates the estimator instead of averaging
         // one frozen realisation.
         const rotated = baseNoise.add(noiseOffsetU).toVar()
-        const marchBase = marchNoise.add(noiseOffsetU.x).toVar()
 
         const hits = float(0).toVar()
 
-        Loop({ start: int(0), end: int(lightSamples), type: 'int', condition: '<' }, ({ i: sampleIdx }) => {
-          const k = float(sampleIdx)
-          const r = rotated.add(vec2(float(PHI1).mul(k), float(PHI2).mul(k))).fract()
+        // One ray toward the emitter point at `r` (in the unit square): adds 1 to `hits` where it is blocked.
+        const traceRay = (r, flag) => {
 
           const sx = r.x.sub(0.5).mul(lightWidth)
           const sy = r.y.sub(0.5).mul(lightHeight)
           const lightWorldPos = lightMatrix.mul(vec4(sx, sy, 0, 1)).xyz
           const toLight = lightWorldPos.sub(worldPos).normalize().toVar()
+          // Past the receiver's own depths in the map: where the ray has risen SELF_CLEARANCE_TEXELS texels × the sine
+          // of the surface's slope off it, far along it at a grazing angle. A ray heading into its surface is blocked
+          // by it.
+          const rise = normal.dot(toLight)
+          const above = rise.greaterThan(0).select(float(1), float(0))
+          const rayStart = max(rayStartOffsetU, selfRise.mul(SELF_CLEARANCE_TEXELS).div(max(rise, 0.05)).mul(above)).toVar()
 
           // Clip the segment to the caster box. Branch-free slab test with a
           // SIGNED reciprocal built from `step`, not from `sign` (sign(0) is 0,
@@ -2835,9 +3347,9 @@ export class RectAreaLightShadow {
             const boxFar = min(min(tHi.x, tHi.y), tHi.z)
 
             // `rayStartOffset` stays the self-hit guard and `rayLength` stays a
-            // safety cap, so the clip can only ever shorten the march.
+            // safety cap, so the clip can only ever shorten the trace.
             const clipOn = clipBoundsU.greaterThan(0)
-            tStart = clipOn.select(max(boxNear, rayStartOffsetU), rayStartOffsetU).toVar()
+            tStart = clipOn.select(max(boxNear, rayStart), rayStart).toVar()
             tEnd = clipOn.select(min(boxFar, rayLengthU), rayLengthU).toVar()
           } else {
             // The segment's entry and exit distances through a box, and whether the part of it past
@@ -2849,10 +3361,10 @@ export class RectAreaLightShadow {
               const tHi = max(tA, tB)
               return [max(max(tLo.x, tLo.y), tLo.z), min(min(tHi.x, tHi.y), tHi.z)]
             }
-            const meets = (near, far) => far.greaterThan(max(near, rayStartOffsetU)).and(near.lessThan(rayLengthU))
+            const meets = (near, far) => far.greaterThan(max(near, rayStart)).and(near.lessThan(rayLengthU))
 
             // The hull of the active slots the segment meets. Meeting none leaves it empty (start past end), and the
-            // ray marches nothing: the map holds nothing for it to hit.
+            // ray traces nothing: the map holds nothing for it to hit.
             const hullNear = float(EMPTY_HULL).toVar()
             const hullFar = float(-EMPTY_HULL).toVar()
             const testSlots = () => {
@@ -2863,8 +3375,6 @@ export class RectAreaLightShadow {
                 const crossed = lo.w.greaterThan(0.5).and(meets(near, far))
                 hullNear.assign(crossed.select(min(hullNear, near), hullNear))
                 hullFar.assign(crossed.select(max(hullFar, far), hullFar))
-                // max.w: the slot's rank by speed, 0 for a still one. A WGSL select() (uniformFlow), not an if/else.
-                if (dynamic !== null) dynamic.assign(crossed.select(max(dynamic, hi.w), dynamic).uniformFlow())
               }
             }
             // A segment that misses the slots' union misses every slot: one slab test spares it the others.
@@ -2876,81 +3386,163 @@ export class RectAreaLightShadow {
             }
 
             const clipOn = clipBoundsU.greaterThan(0)
-            tStart = clipOn.select(max(hullNear, rayStartOffsetU), rayStartOffsetU).toVar()
+            tStart = clipOn.select(max(hullNear, rayStart), rayStart).toVar()
             tEnd = clipOn.select(min(hullFar, rayLengthU), rayLengthU).toVar()
           }
 
-          const startPos = worldPos.add(toLight.mul(tStart))
-          const endPos = worldPos.add(toLight.mul(tEnd))
+          // The flag: the highest rank of the moving casters' boxes the segment meets. A WGSL select() (uniformFlow),
+          // not an if/else.
+          if (flag && dynamic !== null) {
+            Loop({ start: int(0), end: movingCountU, type: 'int', condition: '<' }, ({ i: j }) => {
+              const lo = movingMinU.element(j)
+              const hi = movingMaxU.element(j)
+              const tA = lo.xyz.sub(worldPos).mul(invD)
+              const tB = hi.xyz.sub(worldPos).mul(invD)
+              const tLo = min(tA, tB)
+              const tHi = max(tA, tB)
+              const near = max(max(tLo.x, tLo.y), tLo.z)
+              const far = min(min(tHi.x, tHi.y), tHi.z)
+              const crossed = far.greaterThan(max(near, rayStart)).and(near.lessThan(rayLengthU))
+              dynamic.assign(crossed.select(max(dynamic, hi.w), dynamic).uniformFlow())
+            })
+          }
 
-          // Two transforms per light sample rather than six per step. A
-          // projective mat4 applied to a w = 1 point is affine, so
-          // interpolating in clip space is exactly interpolating in world
-          // space and then transforming.
-          const clipStart = shadowProj.mul(shadowView.mul(vec4(startPos, 1))).toVar()
-          const clipEnd = shadowProj.mul(shadowView.mul(vec4(endPos, 1))).toVar()
-
-          const clipLast = vec4(clipStart).toVar()
-          const zLastLin = linearize(clipStart.z.div(clipStart.w)).toVar()
-          const hit = float(0).toVar()
-
-          // One phase per (pixel, sample), constant across the steps of a ray
-          // so the depth slabs stay gapless, and stratified across the bundle
-          // by k/lightSamples so the bundle still covers each slab evenly.
-          // Clamped off the ends because at phase 0 the first probe lands back
-          // on the ray origin, where `rayStartOffset` is the only thing
-          // standing between it and a self-hit.
-          const probe = mix(float(0.5), marchBase.add(k.div(lightSamples)).fract(), marchJitterU)
-            .clamp(0.05, 0.95)
-            .toVar()
-
+          // The segment in the shadow map: texel x · w, texel y · w and w, the distance along the light's axis, are
+          // each affine in s ∈ [0, 1] from the segment's start to its end. A segment that meets no slot is skipped.
           If(tEnd.greaterThan(tStart), () => {
-            Loop({ start: int(1), end: int(rayMarchSteps + 1), type: 'int', condition: '<' }, ({ i: stepIdx }) => {
-              If(hit.greaterThan(0.5), () => {
-                Break()
+            const toMap = (p) => {
+              const c = shadowProj.mul(shadowView.mul(vec4(p, 1)))
+              return vec3(c.x.add(c.w).mul(mapSize / 2), c.w.sub(c.y).mul(mapSize / 2), c.w)
+            }
+            const a = toMap(worldPos.add(toLight.mul(tStart))).toVar()
+            const d = toMap(worldPos.add(toLight.mul(tEnd))).sub(a).toVar()
+
+            // The part inside the shadow frustum, where the casters are: each side keeps the s where f0 + s·df ≥ 0.
+            const sIn = float(0).toVar()
+            const sOut = float(1).toVar()
+            const keep = (f0, df) => {
+              const cross = f0.negate().div(df)
+              sIn.assign(df.greaterThan(0).select(max(sIn, cross), sIn))
+              sOut.assign(df.lessThan(0).select(min(sOut, cross), sOut))
+              sOut.assign(df.equal(0).and(f0.lessThan(0)).select(float(-1), sOut))
+            }
+            keep(a.x, d.x)
+            keep(a.z.mul(mapSize).sub(a.x), d.z.mul(mapSize).sub(d.x))
+            keep(a.y, d.y)
+            keep(a.z.mul(mapSize).sub(a.y), d.z.mul(mapSize).sub(d.y))
+            keep(a.z.sub(cameraNear), d.z)
+            keep(cameraFar.sub(a.z), d.z.negate())
+
+            If(sOut.greaterThan(sIn), () => {
+              // Over k = s / w instead, both the texel the segment reaches, x0 + k · v, and its depth as the map
+              // stores it, r0 + k · r1, are affine: where it leaves a cell and the depths it spans there take no
+              // division.
+              const invZ = float(1).div(a.z)
+              const x0 = a.xy.mul(invZ).toVar()
+              const v = d.xy.sub(x0.mul(d.z)).toVar()
+              const r0 = depthA.sub(depthB.mul(invZ)).toVar()
+              const r1 = depthB.mul(d.z).mul(invZ).toVar()
+              const kOut = sOut.div(a.z.add(d.z.mul(sOut))).toVar()
+              const k = sIn.div(a.z.add(d.z.mul(sIn))).toVar()
+              // Along each axis the texel moves one way: `toward` is +1 where it grows. The nudge puts a point on a
+              // cell's edge in the cell it moves into.
+              const toward = step(vec2(0), v).mul(2).sub(1).toVar()
+              const ahead = toward.mul(0.5).add(0.5).toVar()
+              const nudge = toward.mul(1e-3).toVar()
+              const invV = vec2(1).div(abs(v).max(1e-20).mul(toward)).toVar()
+
+              // Cell by cell, from a cell TRACE_START_LEVEL levels up: a cell whose spans the segment's depths there
+              // miss is crossed whole and the next one tested a level up; one they meet is tested again a level down,
+              // and at a texel it blocks the ray. A level's cells lie `width` to a row from `offset` in the pyramid.
+              const startLevel = Math.min(TRACE_START_LEVEL, pyramidLevels)
+              const level = int(startLevel).toVar()
+              const cell = float(2 ** startLevel).toVar()
+              const width = int(pyramidSide >> startLevel).toVar()
+              const offset = int(pyramidOffsetOf(pyramidSide, startLevel)).toVar()
+              const depth = r0.add(r1.mul(k)).toVar()
+              const blocked = float(0).toVar()
+              Loop({ start: int(0), end: int(MAX_TRACE_CELLS), type: 'int', condition: '<' }, () => {
+                If(k.greaterThanEqual(kOut), () => {
+                  Break()
+                })
+                const c = floor(x0.add(v.mul(k)).add(nudge).div(cell)).toVar()
+                // Where the segment leaves the cell: through the edge ahead on either axis, or at its end.
+                const kEdge = c.add(ahead).mul(cell).sub(x0).mul(invV)
+                const kExit = min(
+                  min(kEdge.x.greaterThan(k).select(kEdge.x, kOut), kEdge.y.greaterThan(k).select(kEdge.y, kOut)),
+                  kOut,
+                ).toVar()
+                const depthExit = r0.add(r1.mul(kExit)).toVar()
+                const nearest = min(depth, depthExit)
+                const farthest = max(depth, depthExit)
+                const index = ivec2(c).clamp(ivec2(0, 0), ivec2(width.sub(1), width.sub(1)))
+                const readSpan = () => pyramidNode.element(offset.add(index.y.mul(width)).add(index.x))
+                const span = vec4(0).toVar()
+                if (pyramidSide <= MAX_SPAN_TEXELS_SIDE) span.assign(readSpan())
+                else {
+                  If(level.equal(0), () => {
+                    span.assign(texelSpans(index.min(ivec2(mapSize - 1, mapSize - 1))))
+                  }).Else(() => {
+                    span.assign(readSpan())
+                  })
+                }
+                const meets = farthest
+                  .greaterThan(span.x)
+                  .and(nearest.lessThan(span.y))
+                  .or(farthest.greaterThan(span.z).and(nearest.lessThan(span.w)))
+                If(meets, () => {
+                  If(level.equal(0), () => {
+                    blocked.assign(1)
+                    Break()
+                  })
+                  level.subAssign(1)
+                  cell.mulAssign(0.5)
+                  width.assign(width.shiftLeft(1))
+                  offset.subAssign(width.mul(width))
+                }).Else(() => {
+                  k.assign(kExit)
+                  depth.assign(depthExit)
+                  If(level.lessThan(pyramidLevels), () => {
+                    offset.addAssign(width.mul(width))
+                    width.assign(width.shiftRight(1))
+                    level.addAssign(1)
+                    cell.mulAssign(2)
+                  })
+                })
               })
 
-              const t = float(stepIdx).div(rayMarchSteps)
-              const clipSample = mix(clipStart, clipEnd, t).toVar()
-              const clipMid = mix(clipLast, clipSample, probe)
-
-              const ndcMid = clipMid.xyz.div(clipMid.w)
-              const uvMid = vec2(ndcMid.x.mul(0.5).add(0.5), ndcMid.y.mul(-0.5).add(0.5)).toVar()
-
-              const outOfBounds = uvMid.x
-                .lessThan(0)
-                .or(uvMid.x.greaterThan(1))
-                .or(uvMid.y.lessThan(0))
-                .or(uvMid.y.greaterThan(1))
-                .or(ndcMid.z.lessThan(0))
-                .or(ndcMid.z.greaterThan(1))
-              If(outOfBounds, () => {
-                Break()
-              })
-
-              // Without three's identity uv matrix, which costs each step multiply-adds and a uniform.
-              const sceneZRaw = shadowDepthNode.sample(uvMid).setUpdateMatrix(false).r
-
-              // `zLastLin` is the previous iteration's `zSampleLin` — carried
-              // rather than recomputed, one linearise per step instead of two.
-              const zSampleLin = linearize(clipSample.z.div(clipSample.w)).toVar()
-              const zMinLin = min(zLastLin, zSampleLin)
-              const zMaxLin = max(zLastLin, zSampleLin)
-              const sceneZLin = linearize(sceneZRaw)
-
-              const insideInterval = sceneZLin.greaterThan(zMinLin.sub(rayBiasU)).and(sceneZLin.lessThan(zMaxLin))
-              const isHit = insideInterval.select(float(1), float(0))
-              hit.assign(max(hit, isHit))
-
-              clipLast.assign(clipSample)
-              zLastLin.assign(zSampleLin)
+              // A ray still short of its end when the cells run out counts as blocked.
+              hits.addAssign(max(blocked, k.lessThan(kOut).select(float(1), float(0))))
             })
           })
+        }
 
-          hits.addAssign(hit)
+        Loop({ start: int(0), end: int(lightSamples), type: 'int', condition: '<' }, ({ i: sampleIdx }) => {
+          const k = float(sampleIdx)
+          traceRay(rotated.add(vec2(float(PHI1).mul(k), float(PHI2).mul(k))).fract(), true)
         })
 
-        result.assign(float(1).sub(hits.div(lightSamples)))
+        // A short history averages few frames: more rays stand in for them, from a stream of their own. All of
+        // `motionLightSamples` while a moving caster's box is crossed; after, motionLightSamples / the frames kept, so a
+        // shadow a mover has just left stays as smooth while its history grows back.
+        const samples = float(lightSamples).toVar()
+        const maxExtra = motionLightSamples - lightSamples
+        if (dynamic !== null && maxExtra > 0) {
+          const lastUV = motionNode === null ? uvNode : uvNode.sub(motionNode.sample(uvNode).setUpdateMatrix(false).xy)
+          const kept = lastHistoryNode.sample(lastUV).setUpdateMatrix(false).b.max(1)
+          const forKept = float(motionLightSamples).div(kept).ceil().sub(lightSamples).clamp(0, maxExtra)
+          const extra = dynamic.greaterThan(0.5).select(float(maxExtra), forKept).toVar()
+          If(extra.greaterThan(0.5), () => {
+            const motionRotated = baseNoise.add(motionNoiseOffsetU).toVar()
+            Loop({ start: int(0), end: int(extra), type: 'int', condition: '<' }, ({ i: sampleIdx }) => {
+              const k = float(sampleIdx)
+              traceRay(motionRotated.add(vec2(float(PHI1).mul(k), float(PHI2).mul(k))).fract(), false)
+            })
+            samples.addAssign(extra)
+          })
+        }
+
+        result.assign(float(1).sub(hits.div(samples)))
       })
 
       if (dynamic === null) return vec4(result, mainLinear, 0, 1)
@@ -2985,6 +3577,7 @@ export class RectAreaLightShadow {
     const historyMaxU = this.historyMaxLengthNode
     const disoccRelU = this.disocclusionDepthRelNode
     const varianceGammaU = this.varianceClipGammaNode
+    const clipFloorU = this.#clipFloorNode
     const material = this.#temporalMaterial
 
     if (!this.#motionVectors && !this.#edgeAwareHistory && !this.#dynamicHistory) {
@@ -3047,8 +3640,10 @@ export class RectAreaLightShadow {
         // the depth test passes and the history is stale, and clamping it into
         // the current frame's local distribution is the only thing pulling it
         // forward. It also catches sub-pixel reprojection landing on a
-        // same-depth-but-differently-shadowed neighbour.
-        const clipped = min(meanF.add(stdF), max(meanF.sub(stdF), history.r))
+        // same-depth-but-differently-shadowed neighbour. At least one light sample's share wide: a 3×3 that reads all
+        // lit or all shadowed has no spread, and a box of width 0 would pin the history to it.
+        const clipWidth = max(stdF, clipFloorU)
+        const clipped = min(meanF.add(clipWidth), max(meanF.sub(clipWidth), history.r))
 
         // Treat the spatial seed as 9 frames of accumulation, so the first frame
         // after a reset is not blown away by a fresh alpha = 1.
@@ -3287,10 +3882,11 @@ export class RectAreaLightShadow {
       }
 
       // Clipped into this frame's local distribution, `varianceClipGamma` deviations either side of the mean
-      // (`dynamicVarianceClipGamma` while a flag lasts), which absorbs a moving light; the spatial seed counts as 9
-      // frames, so the first frame after a reset is not blown away by a fresh alpha = 1.
+      // (`dynamicVarianceClipGamma` while a flag lasts), which absorbs a moving light, and at least one light sample's
+      // share wide: a 3×3 that reads all lit or all shadowed has no spread, and a box of width 0 would pin the history
+      // to it. The spatial seed counts as 9 frames, so the first frame after a reset is not blown away by alpha = 1.
       const gamma = dynamic ? isDynamic.select(dynamicGammaU, varianceGammaU).uniformFlow() : varianceGammaU
-      const clipWidth = sigma.mul(gamma).toVar()
+      const clipWidth = max(sigma.mul(gamma), clipFloorU).toVar()
       const clipped = min(meanF.add(clipWidth), max(meanF.sub(clipWidth), historyFactor))
       const seedFactor = validHistory.select(clipped, meanF)
       const seedLength = validHistory.select(historyLength, float(9))
@@ -3311,7 +3907,13 @@ export class RectAreaLightShadow {
 
   // A depth-aware separable blur. The edge-stopping depth rides in the
   // input's G channel, so a tap is one fetch rather than two plus a divide,
-  // and each pass forwards the depth it read.
+  // and each pass forwards the depth it read. A tap also counts only as far as it lies on the plane of the centre's
+  // surface, so a caster's lit face and the shadowed floor beside its outline don't mix, however near in depth.
+  //
+  // Possible improvement: cap the reach at each shadow's soft-edge width, from how far its rays travel before a caster
+  // blocks them. The width narrows to nothing where a caster touches its receiver, so the thin contact shadow there,
+  // which this reach washes out, would stay sharp. On its own it shows the shadow map's texels as steps along sharp
+  // edges, and they flicker: it needs a finer map near contacts, or smoothing along the edges, as well.
   #buildBlurMaterial() {
     const inputNode = this.#blurInputTextureNode
     const dirNode = this.#blurDirectionNode
@@ -3336,6 +3938,14 @@ export class RectAreaLightShadow {
 
       const axisRes = mix(resNode.x, resNode.y, dirNode.y).toVar()
 
+      // The centre's surface along the axis, from the neighbour on its flatter side: the inverse depth relative to the
+      // centre's, which is linear along a plane, per texel.
+      const relativeAt = (depth) => centerDepthLin.div(max(depth, float(1e-4))).sub(1)
+      const texelStep = dirNode.div(axisRes).toVar()
+      const ahead = relativeAt(inputNode.sample(uvNode.add(texelStep)).g).toVar()
+      const behind = relativeAt(inputNode.sample(uvNode.sub(texelStep)).g).toVar()
+      const slope = abs(ahead).lessThan(abs(behind)).select(ahead, behind.negate()).toVar()
+
       // Narrower with depth, as a penumbra of a fixed width in metres narrows on screen.
       const depthTerm = float(BLUR_REFERENCE_DEPTH).div(max(centerDepthLin, float(BLUR_REFERENCE_DEPTH)))
       const sharpTerm = float(1).sub(blurSharpU.mul(centerFactor.sub(0.5).mul(centerFactor.sub(0.5))))
@@ -3350,12 +3960,17 @@ export class RectAreaLightShadow {
         radius.mulAssign(mix(float(1), blurScaleU, shortness))
       }
 
+      const tapTexels = radius.mul(axisRes).toVar()
       const sum = float(0).toVar()
       const wSum = float(0).toVar()
       for (let i = -4; i <= 4; i++) {
         const offset = dirNode.mul(radius).mul(float(i))
         const s = inputNode.sample(uvNode.add(offset))
-        const w = float(weights[i + 4]).mul(exp(abs(s.g.sub(centerDepthLin)).mul(depthBiasU).negate()))
+        // How far off the centre's plane, against a tolerance that grows with the plane's own change out to the tap.
+        const onPlane = slope.mul(tapTexels).mul(i)
+        const tolerance = abs(onPlane).mul(PLANE_SLOPE_TOLERANCE).add(PLANE_DEPTH_TOLERANCE)
+        const offPlane = abs(relativeAt(s.g).sub(onPlane)).div(tolerance)
+        const w = float(weights[i + 4]).mul(exp(abs(s.g.sub(centerDepthLin)).mul(depthBiasU).add(offPlane).negate()))
         sum.addAssign(s.r.mul(w))
         wSum.addAssign(w)
       }

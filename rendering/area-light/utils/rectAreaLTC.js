@@ -6,7 +6,7 @@
  * tables, built when the first shader reads them, in place of `RectAreaLightNode.setLTC()`.
  *
  *   import { horizonClip, ltcBasis, ltcFormFactor, ltcLobe, rectAreaCorners, rectAreaDiffuseFormFactor, rectAreaFacing }
- *     from 'three-advanced-techniques'
+ *     from 'three-advanced-techniques/rendering/area-light/utils/rectAreaLTC.js'
  *
  *   // in a PhysicalLightingModel subclass; the lobe can be built once per pixel and shared by every light
  *   directRectArea({ lightPosition, halfWidth, halfHeight, lightColor, reflectedLight }, builder) {
@@ -117,14 +117,22 @@ export function rectAreaCorners(center, P, halfWidth, halfHeight) {
 }
 
 /**
+ * The vector form factor rectAreaDiffuseFormFactor() clips, from rectAreaCorners(): its length is how much of the
+ * view the rect fills, whatever the normal, and its z along a unit normal N is N · f.
+ */
+export function rectAreaVectorFormFactor(corners) {
+  const [c0, c1, c2, c3] = corners.map((c) => c.normalize().toVar())
+  return quadFormFactor(c0, c3, c2, c1).toVar()
+}
+
+/**
  * three's diffuse form factor: LTC_Evaluate with an identity matrix. That only rotates the corners into a basis of
  * determinant −1, which turns the vector form factor into minus the rotated one. Integrated with the winding
  * reversed, its length is unchanged and its z is N · f, so no basis is needed. N must be unit length, as three's
  * normals are: at |N| = 1.01 the result is up to 51% off. `clip` is from horizonClip(), three's by default.
  */
 export function rectAreaDiffuseFormFactor(corners, N, clip) {
-  const [c0, c1, c2, c3] = corners.map((c) => c.normalize().toVar())
-  const f = quadFormFactor(c0, c3, c2, c1).toVar()
+  const f = rectAreaVectorFormFactor(corners)
   return clippedSphereFormFactor(f, N.dot(f), clip)
 }
 

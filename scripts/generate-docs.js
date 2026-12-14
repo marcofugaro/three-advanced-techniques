@@ -6,7 +6,7 @@
  *
  *   npm run docs
  *
- * The main modules are the ones three-advanced-techniques.d.ts re-exports, grouped by the root README's sections.
+ * The main modules are the ones three-advanced-techniques.d.ts re-exports from outside a utils/ folder, grouped by the root README's sections.
  * utils/GPUTierDetector.js joins them as a utility, read from its JSDoc.
  */
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmdirSync, unlinkSync, writeFileSync } from 'node:fs'
@@ -109,6 +109,7 @@ const entry = ts.createSourceFile(ENTRY, read(ENTRY), ts.ScriptTarget.Latest, tr
 const mainSources = entry.statements
   .filter((s) => ts.isExportDeclaration(s) && !s.exportClause && s.moduleSpecifier)
   .map((s) => posix.normalize(s.moduleSpecifier.text))
+  .filter((source) => !source.includes('/utils/')) // helpers: exported, not documented
 
 // rendering/bloom/BloomNode.js → { id: 'BloomNode', category: 'rendering', technique: 'bloom', folder: 'rendering/bloom' }
 const mains = mainSources.map((source) => {

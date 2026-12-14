@@ -167,7 +167,7 @@ import {
   rectAreaCorners,
   rectAreaDiffuseFormFactor,
   rectAreaFacing,
-} from '../rendering/area-light/rectAreaLTC.js'
+} from '../rendering/area-light/utils/rectAreaLTC.js'
 import { PrecomputedAmbientOcclusion } from '../rendering/precomputed-lighting/PrecomputedAmbientOcclusion.js'
 import { RectAreaLightShadow, RectAreaLightShadowHelper } from '../rendering/area-light/RectAreaLightShadow.js'
 import { syncUnjitteredProjection, taau } from '../rendering/taau/TAAUNode.js'
@@ -597,7 +597,7 @@ const params = {
   keyShadowNormalBias: 0.02,
   keyShadowAutoFitPadding: 0.05, // m
   keyShadowLightSamples: 4, // rebuild
-  keyShadowRayMarchSteps: 10, // rebuild
+  keyShadowMotionLightSamples: 16, // rebuild
   keyShadowNoiseType: 'blue', // blue | ign (reload)
   keyShadowBlueNoiseSize: 64, // reload
   keyShadowRayStartOffset: 0.05, // m
@@ -615,7 +615,6 @@ const params = {
   keyShadowUpsampleDepthBias: 8,
   keyShadowClipCasterBounds: true,
   keyShadowCasterBoundsMargin: 0.1, // m
-  keyShadowMarchJitterAmplitude: 1,
   keyShadowNoiseFrameJitter: true,
   keyShadowTemporalAccumulation: true,
   keyShadowHistoryMaxLength: 16,
@@ -4351,7 +4350,7 @@ const KEY_SHADOW_SETTINGS = {
   normalBias: 'keyShadowNormalBias',
   shadowFitPadding: 'keyShadowAutoFitPadding',
   lightSamples: 'keyShadowLightSamples',
-  rayMarchSteps: 'keyShadowRayMarchSteps',
+  motionLightSamples: 'keyShadowMotionLightSamples',
   rayStartOffset: 'keyShadowRayStartOffset',
   rayLength: 'keyShadowRayLength',
   rayBias: 'keyShadowRayBias',
@@ -4365,7 +4364,6 @@ const KEY_SHADOW_SETTINGS = {
   upsampleDepthBias: 'keyShadowUpsampleDepthBias',
   clipCasterBounds: 'keyShadowClipCasterBounds',
   casterBoundsMargin: 'keyShadowCasterBoundsMargin',
-  marchJitterAmplitude: 'keyShadowMarchJitterAmplitude',
   noiseFrameJitter: 'keyShadowNoiseFrameJitter',
   temporalAccumulation: 'keyShadowTemporalAccumulation',
   historyMaxLength: 'keyShadowHistoryMaxLength',

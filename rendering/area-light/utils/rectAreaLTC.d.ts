@@ -82,6 +82,12 @@ export declare function rectAreaCorners(
   halfHeight: Node<'vec3'>,
 ): [Node<'vec3'>, Node<'vec3'>, Node<'vec3'>, Node<'vec3'>]
 
+/**
+ * The vector form factor rectAreaDiffuseFormFactor() clips, from rectAreaCorners(): its length is how much of the view
+ * the rect fills, whatever the normal, and its z along a unit normal `N` is `N · f`.
+ */
+export declare function rectAreaVectorFormFactor(corners: readonly Node<'vec3'>[]): Node<'vec3'>
+
 /** three's diffuse form factor of a rect, from rectAreaCorners(). `N` must be unit length. */
 export declare function rectAreaDiffuseFormFactor(
   corners: readonly Node<'vec3'>[],

@@ -5,7 +5,8 @@ Advanced three.js WebGPU techniques, written in TSL and shipped as plain ES modu
 ## Layout
 
 - `three-advanced-techniques.js`: the package entry, re-exporting each technique's main module with `export * from`.
-  It never re-exports anything from a `utils/` folder: users import those by path
+  It re-exports nothing from a `utils/` folder but `rectAreaLTC`, which has a `.d.ts` and stays
+  out of the docs: users import the other helpers by path
   (`three-advanced-techniques/rendering/motion-blur/utils/CameraVelocity.js`), which `exports` in `package.json` allows.
   `three-advanced-techniques.d.ts` re-exports the main modules' types the same way.
 - `rendering/<technique>/`: one folder per rendering technique (ambient-occlusion, area-light, bloom,

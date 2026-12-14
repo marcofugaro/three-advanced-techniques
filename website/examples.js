@@ -61,7 +61,7 @@ export const EXAMPLE_CATEGORIES = [
         screenshot: 'rendering/area-light/index.webp',
         technique: 'area-light',
         description:
-          "Soft shadows from a RectAreaLight softbox, ray-marched in screen space toward the light's whole area.",
+          'Accurate ray-traced soft shadows for RectAreaLight, a faster drop-in replacement for RectAreaLight, and wrap lighting that reaches further round the object to give it a softer shading look.',
       },
       {
         id: 'bloom',

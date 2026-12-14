@@ -1,4 +1,4 @@
-// Screen-space ray-marched soft shadows for THREE.RectAreaLight: sharp at contact, softer with distance, from casters
+// Screen-space ray-traced soft shadows for THREE.RectAreaLight: sharp at contact, softer with distance, from casters
 // that move, deform and animate:
 //
 //   const shadow = new RectAreaLightShadow(rectAreaLight, { rayLength: 5 })
@@ -39,7 +39,7 @@ export type RectAreaLightShadowDebugView =
 export interface RectAreaLightShadowOptions {
   /** Whether the shadow renders; off, the mask is 1. Default true. */
   enabled?: boolean
-  /** Width and height of the shadow map, in texels. Default 1024. */
+  /** Width and height of the shadow map, in texels. Rebuilds the factor pass. Default 1024. */
   mapSize?: number
   /** The shadow camera's fov, in degrees, until `autoFitShadowCamera` fits it. Default 110. */
   fov?: number
@@ -51,33 +51,61 @@ export interface RectAreaLightShadowOptions {
   bias?: number
   /** Stored for parity with three's LightShadow, not applied. */
   normalBias?: number
-  /** Points on the emitter each mask texel marches toward, per frame. Rebuilds the factor pass. Default 4. */
+  /** Points on the emitter each mask texel traces a ray toward, per frame. Rebuilds the factor pass. Default 4. */
   lightSamples?: number
-  /** Steps along each ray. Rebuilds the factor pass. Default 10. */
-  rayMarchSteps?: number
-  /** Metres from the receiver the march starts at, against self-shadowing. Default 0.05. */
+  /**
+   * Points a texel traces toward in all where a moving caster's shadow falls, so moving shadows, which keep little
+   * history, stay smooth instead of splotchy. Where the caster has just left, the texel takes this many divided by the
+   * frames of history it has built up again, so the shadow doesn't turn blotchy for a moment. At most `lightSamples`
+   * turns it off. Rebuilds the factor pass. Default 16.
+   */
+  motionLightSamples?: number
+  /**
+   * Metres from the receiver each ray starts at, against self-shadowing. A ray leaving a surface the light grazes
+   * starts farther, past that surface's own depths in the shadow map, so the surface doesn't shadow itself in bands.
+   * Default 0.05.
+   */
   rayStartOffset?: number
-  /** Metres the march reaches toward the light. Default 5. */
+  /** Metres each ray reaches toward the light. Default 5. */
   rayLength?: number
-  /** Metres behind a step that a caster's depth still counts as a hit: the casters' assumed thickness. Default 0.2. */
+  /**
+   * The casters' assumed thickness, in metres: how far behind a caster's surface a ray still counts as blocked, where
+   * its real thickness is unknown (`casterThickness: 'rayBias'`, a caster with no back face of its own, the second
+   * layer). Default 0.2.
+   */
   rayBias?: number
-  /** Clips each ray to the caster boxes it crosses, for shorter steps. Default true. */
+  /**
+   * How thick casters are: 'backFaces' measures each one to its back faces, as the light sees it, so thin legs and rods
+   * cast faint shadows and a thick caster blocks every ray through it; 'rayBias' takes every caster as `rayBias` thick
+   * and draws the casters once fewer per frame. Rebuilds the factor pass. Default 'backFaces'.
+   */
+  casterThickness?: 'backFaces' | 'rayBias'
+  /** The thinnest a caster counts as with 'backFaces', in metres: a sheet seen edge-on still blocks. Default 0.02. */
+  minCasterThickness?: number
+  /** Clips each ray to the caster boxes it crosses: the same shadow, from less of the shadow map. Default true. */
   clipCasterBounds?: boolean
   /** Slack round each caster box, in metres. Default 0.1. */
   casterBoundsMargin?: number
   /** Most boxes the casters are packed into, 1 to 8. Rebuilds the factor pass. Default 4. */
   maxCasterBoxes?: number
-  /** Dithers each probe inside its step, 0 to 1. Default 1. */
-  marchJitterAmplitude?: number
+  /**
+   * Depth layers the shadow map keeps, 1 or 2. With 2, a caster hidden from the light's centre behind another (a
+   * pillar under a hanging disc, a knot's back loops behind its front ones) still casts its own shadow; 1 draws the
+   * casters once fewer per frame and lets the nearer caster hide it. Rebuilds the factor pass. Default 2.
+   */
+  shadowMapLayers?: 1 | 2
   /** Advances the emitter samples every frame, for the accumulation to average. Default true. */
   noiseFrameJitter?: boolean
-  /** The march's dither: 'blue' noise, generated or `blueNoiseTexture`, or interleaved gradient noise. Default 'blue'. */
+  /**
+   * The noise that varies each texel's points on the emitter: 'blue' noise, generated or `blueNoiseTexture`, or
+   * interleaved gradient noise. Default 'blue'.
+   */
   noiseType?: 'blue' | 'ign'
   /** Width of the generated blue-noise tile, or of `blueNoiseTexture` while its image loads. Default 64. */
   blueNoiseSize?: number
   /**
-   * A square tile to sample instead of generating one, RepeatWrapping and NoColorSpace; not disposed with the shadow.
-   * Default null.
+   * A square tile to sample instead of generating one, with its own noise in red and in green, RepeatWrapping and
+   * NoColorSpace; not disposed with the shadow. Default null.
    */
   blueNoiseTexture?: Texture | null
   /** Fraction of the drawing buffer the mask runs at. Default 0.5. */
@@ -90,7 +118,11 @@ export interface RectAreaLightShadowOptions {
   disocclusionDepthRel?: number
   /** Local depth slopes the disocclusion test widens by, so grazing surfaces keep their history. Default 1.5. */
   disocclusionSlopeTolerance?: number
-  /** Half-width of the history's clip box, in standard deviations: lower lags less and is noisier. Default 2. */
+  /**
+   * Half-width of the history's clip box, in standard deviations: lower lags less and is noisier. The box is never
+   * narrower than one light sample's share (1 / `lightSamples`), so a patch that reads all lit or all shadowed can't
+   * pin the history and leave splotches. Default 2.
+   */
   varianceClipGamma?: number
   /** Reprojects by each surface's own motion (object, instance and skinning), not the camera's alone. Default true. */
   motionVectors?: boolean
@@ -118,7 +150,10 @@ export interface RectAreaLightShadowOptions {
   blurSharp?: number
   /** The blur's least radius, in mask texels. Default 0.2. */
   blurThreshold?: number
-  /** The blur's depth edge-stop, per metre. Default 3. */
+  /**
+   * The blur's depth edge-stop, per metre. The blur also keeps to each surface, so a caster's lit face never bleeds
+   * into the shadow beside it. Default 3.
+   */
   depthBias?: number
   /** The upsample's depth edge-stop, per metre. Default 8. */
   upsampleDepthBias?: number
@@ -147,7 +182,7 @@ export interface RectAreaLightShadowInfo {
   shadowMapRendered: boolean
   /** Visible `castShadow` meshes, lines and points. */
   casterCount: number
-  /** Caster boxes the march was clipped to. */
+  /** Caster boxes the rays were clipped to. */
   slotCount: number
   /** Of those, the boxes holding a caster that moved. */
   dynamicSlotCount: number
@@ -197,14 +232,16 @@ export declare class RectAreaLightShadow {
   bias: number
   normalBias: number
   lightSamples: number
-  rayMarchSteps: number
+  motionLightSamples: number
   rayStartOffset: number
   rayLength: number
   rayBias: number
+  casterThickness: 'backFaces' | 'rayBias'
+  minCasterThickness: number
   clipCasterBounds: boolean
   casterBoundsMargin: number
   maxCasterBoxes: number
-  marchJitterAmplitude: number
+  shadowMapLayers: 1 | 2
   noiseFrameJitter: boolean
   readonly noiseType: 'blue' | 'ign'
   /** Applies on the next `render()`, which replaces the mask's targets. */
@@ -244,8 +281,8 @@ export declare class RectAreaLightShadow {
   readonly rayStartOffsetNode: UniformNode<'float'>
   readonly rayLengthNode: UniformNode<'float'>
   readonly rayBiasNode: UniformNode<'float'>
+  readonly minCasterThicknessNode: UniformNode<'float'>
   readonly clipCasterBoundsNode: UniformNode<'float'>
-  readonly marchJitterAmplitudeNode: UniformNode<'float'>
   readonly historyMaxLengthNode: UniformNode<'float'>
   readonly disocclusionDepthRelNode: UniformNode<'float'>
   readonly disocclusionSlopeToleranceNode: UniformNode<'float'>

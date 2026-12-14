@@ -1,13 +1,16 @@
 // Blue noise texture generation using the void-and-cluster algorithm.
 //
-//   import { generateBlueNoiseTexture } from 'three-advanced-techniques/rendering/area-light/utils/blueNoise.js'
+//   import { generateBlueNoiseTexture } from 'three-advanced-techniques/utils/blueNoise.js'
 //
 //   const noise = generateBlueNoiseTexture(64) // a 64 × 64 R8 tile with RepeatWrapping, ranks spread over 0 to 1
 //   const dither = texture(noise, screenCoordinate.xy.div(64)).r
 //
+//   const pairs = generateBlueNoiseTexture(64, Math.random, 2) // RG8: two independent tiles, both in one read
+//   const point = texture(pairs, screenCoordinate.xy.div(64)).rg
+//
 // Reference: Ulichney 1993 — http://cv.ulichney.com/papers/1993-void-cluster.pdf
 
-import { DataTexture, RepeatWrapping, RedFormat, UnsignedByteType } from 'three/webgpu'
+import { DataTexture, RepeatWrapping, RedFormat, RGFormat, UnsignedByteType } from 'three/webgpu'
 
 // ── Utilities ──────────────────────────────────────────────────────────────
 
@@ -263,26 +266,30 @@ class BlueNoiseGenerator {
 
 /**
  * Generate a blue noise DataTexture.
- * Returns a single-channel (Red) 8-bit texture with RepeatWrapping,
- * suitable for sampling in shaders as a tileable noise source.
+ * Returns an 8-bit texture with RepeatWrapping, suitable for sampling in shaders
+ * as a tileable noise source.
  *
  * @param {number} [size=64] - Width and height in texels.
  * @param {() => number} [random=Math.random] - Uniform [0, 1) source; a seeded one makes the tile reproducible.
+ * @param {1|2} [channels=1] - Independent tiles: in red alone, or in red and green.
  */
-export function generateBlueNoiseTexture(size = 64, random = Math.random) {
-  const generator = new BlueNoiseGenerator()
-  generator.size = size
-  generator.random = random
+export function generateBlueNoiseTexture(size = 64, random = Math.random, channels = 1) {
+  const pixels = new Uint8Array(size * size * channels)
+  for (let channel = 0; channel < channels; channel++) {
+    // a generator per channel: its scores carry over from one run to the next
+    const generator = new BlueNoiseGenerator()
+    generator.size = size
+    generator.random = random
 
-  const { data, maxValue } = generator.generate()
+    const { data, maxValue } = generator.generate()
 
-  // Normalize Uint32 ranks to Uint8 [0, 255]
-  const pixels = new Uint8Array(size * size)
-  for (let i = 0, l = data.length; i < l; i++) {
-    pixels[i] = (data[i] / maxValue) * 255
+    // Normalize Uint32 ranks to Uint8 [0, 255]
+    for (let i = 0, l = data.length; i < l; i++) {
+      pixels[i * channels + channel] = (data[i] / maxValue) * 255
+    }
   }
 
-  const texture = new DataTexture(pixels, size, size, RedFormat, UnsignedByteType)
+  const texture = new DataTexture(pixels, size, size, channels === 2 ? RGFormat : RedFormat, UnsignedByteType)
   texture.wrapS = RepeatWrapping
   texture.wrapT = RepeatWrapping
   texture.needsUpdate = true
