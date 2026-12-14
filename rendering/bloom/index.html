@@ -69,6 +69,7 @@
       import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js'
       import GUI from 'lil-gui'
       import Stats from 'stats-gl'
+      import { ControlPanel } from '../../utils/ControlPanel.js'
       import '../area-light/rectAreaLTC.js' // three's RectAreaLight, with its LTC tables
       import { taau } from '../taau/TAAUNode.js'
       import { bloom } from './BloomNode.js'
@@ -169,7 +170,9 @@
       document.body.appendChild(renderer.domElement)
       await renderer.init()
 
-      const stats = new Stats({ trackGPU: renderer.hasFeature('timestamp-query') })
+      const stats = new Stats({ trackGPU: renderer.hasFeature('timestamp-query'), samplesLog: 3600 })
+      // A 60 FPS first reading starts the FPS graph's scale at 0–60.
+      stats.averageFps.logs.push(60)
       document.body.appendChild(stats.dom)
       stats.init(renderer)
 
@@ -525,13 +528,20 @@
       setOutput()
 
       const gui = new GUI({ title: 'Bloom' })
-      if (window.innerWidth < 600) gui.close()
+      if (window.innerWidth < 720) gui.close()
       gui.add(params, 'bloom').onChange(setOutput)
       gui.add(bloomNode.strength, 'value', 0, 3, 0.01).name('strength')
       gui.add(bloomNode.radius, 'value', 0, 1, 0.01).name('radius')
-      gui.add(bloomNode.threshold, 'value', 0, 2.5, 0.01).name('threshold')
+      gui.add(bloomNode.threshold, 'value', 0, 1.5, 0.01).name('threshold')
       gui.add(neonGain, 'value', 0, 2, 0.01).name('neon strength')
       gui.add(params, 'speed', 0, 3, 0.01)
+
+      // The panel shows a few of the GUI's controls; P swaps it for the GUI
+      const panel = new ControlPanel(gui)
+      panel.add(params, 'bloom', 'Enabled')
+      panel.add(bloomNode.strength, 'value')
+      panel.add(bloomNode.radius, 'value')
+      panel.add(bloomNode.threshold, 'value')
 
       const timer = new THREE.Timer()
       timer.connect(document)

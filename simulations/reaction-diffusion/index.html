@@ -36,9 +36,10 @@
 
       // Feed and kill rates of Gray-Scott's classic regimes, at diffusion rates 1 and 0.5.
       const PRESETS = {
+        default: { feedRate: 0.037, killRate: 0.06 },
         coral: { feedRate: 0.0545, killRate: 0.062 },
         mitosis: { feedRate: 0.0367, killRate: 0.0649 },
-        spots: { feedRate: 0.03, killRate: 0.062 },
+        'Cyclic Cellular Automata': { feedRate: 0.018, killRate: 0.051, speed: 0.25 },
         maze: { feedRate: 0.029, killRate: 0.057 },
         worms: { feedRate: 0.078, killRate: 0.061 },
         holes: { feedRate: 0.039, killRate: 0.058 },
@@ -49,8 +50,8 @@
       const RADIUS = 0.234 // m
 
       const params = {
-        preset: 'coral',
-        ...PRESETS.coral,
+        preset: 'default',
+        ...PRESETS.default,
         speed: 1,
         detail: DETAILS['164k vertices'],
         spin: 1, // turns a minute
@@ -195,24 +196,36 @@
       // ---- GUI ----
 
       const gui = lab.gui
-      gui.add({ clear: () => rd.clear() }, 'clear').name('Clear')
+      const clear = gui.add({ clear: () => rd.clear() }, 'clear').name('Clear')
       const rates = []
       gui.add(params, 'preset', Object.keys(PRESETS)).onChange((name) => {
-        Object.assign(params, PRESETS[name])
+        Object.assign(params, { speed: 1 }, PRESETS[name])
         for (const controller of rates) controller.updateDisplay()
         applySettings()
         lab.reset() // a regime grows from fresh seeds, not over the last one's pattern
       })
       rates.push(gui.add(params, 'feedRate', 0.01, 0.1, 0.0005).name('feed').onChange(applySettings))
       rates.push(gui.add(params, 'killRate', 0.04, 0.075, 0.0005).name('kill').onChange(applySettings))
-      gui.add(params, 'speed', 0, 3, 0.05).onChange(applySettings)
+      rates.push(gui.add(params, 'speed', 0, 3, 0.05).onChange(applySettings))
       gui.add(params, 'spin', 0, 10, 0.1).name('spin (turns/min)')
       const brushFolder = gui.addFolder('Brush')
       brushFolder.add(params, 'brushMode', ['seed', 'erase']).name('mode').onChange(applySettings)
-      brushFolder.add(params, 'brushRadius', 4, 40, 1).name('radius (mm)').onChange(applySettings)
+      brushFolder.add(params, 'brushRadius', 4, 40, 1).name('radius').onChange(applySettings)
       const surface = gui.addFolder('Surface')
-      surface.add(params, 'relief', 0, 12, 0.1).name('relief (mm)').onChange(applySettings)
       surface.add(params, 'detail', DETAILS).name('mesh').onChange(rebuild)
+
+      // The panel shows a few of the GUI's controls; P swaps it for the GUI
+      const panel = lab.panel
+      panel.add(lab, 'reset')
+      panel.add(clear)
+      panel.add(params, 'preset')
+      panel.add(params, 'feedRate')
+      panel.add(params, 'killRate')
+      panel.add(params, 'speed')
+      panel.add(params, 'spin')
+      panel.title('Brush')
+      panel.add(params, 'brushMode')
+      panel.add(params, 'brushRadius')
 
       // The sphere's first frame builds its draw pipelines behind the loading screen.
       await paint()

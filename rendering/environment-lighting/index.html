@@ -66,11 +66,13 @@
         velocity,
       } from 'three/tsl'
       import { OrbitControls } from 'three/addons/controls/OrbitControls.js'
+      import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js'
       import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js'
       import { MeshoptDecoder } from 'three/addons/libs/meshopt_decoder.module.js'
       import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js'
       import GUI from 'lil-gui'
       import Stats from 'stats-gl'
+      import { ControlPanel } from '../../utils/ControlPanel.js'
       import '../area-light/rectAreaLTC.js' // three's RectAreaLight, with its LTC tables
       import { bloom } from '../bloom/BloomNode.js'
       import { taau } from '../taau/TAAUNode.js'
@@ -80,11 +82,12 @@
       // ---- An underground garage whose light keeps changing: a figure on a turntable, lit by the room as it is now ----
 
       const params = {
+        enabled: true, // off, the figure takes three's RoomEnvironment and nothing is captured
         live: true, // re-capture the environment as it changes
         diffuse: 'probes', // the figure's diffuse: the probe column's, or the PMREM's roughest level
         probes: 3,
         showProbes: false,
-        refresh: 'two frames', // the whole refresh in two frames, a slice a frame, or in every frame
+        refresh: 'two frames', // the whole refresh in two frames, a slice a frame over many, or in every frame
         facesPerSlice: 2,
         levelsPerSlice: 2,
         prefilter: 64, // the PMREM prefilter's samples on its first rough level; 0 for three's
@@ -111,7 +114,9 @@
       document.body.appendChild(renderer.domElement)
       await renderer.init()
 
-      const stats = new Stats({ trackGPU: renderer.hasFeature('timestamp-query') })
+      const stats = new Stats({ trackGPU: renderer.hasFeature('timestamp-query'), samplesLog: 3600 })
+      // A 60 FPS first reading starts the FPS graph's scale at 0–60.
+      stats.averageFps.logs.push(60)
       document.body.appendChild(stats.dom)
       stats.init(renderer)
 
@@ -685,6 +690,8 @@
 
       const CAPTURE = { near: 0.05, far: 100, size: 256, position: new THREE.Vector3(0, 1.05, 0) }
       const generator = new SlicedPMREMGenerator(renderer, { samples: params.prefilter || null })
+      const defaultRoom = new RoomEnvironment()
+      const DEFAULT_ROOM_INTENSITY = 0.35 // on the figure; its studio lamps are far brighter than the garage
       let probes = null
       let probesHelper = null
       const probeHeights = (count) =>
@@ -730,7 +737,7 @@
         })
         probesHelper.visible = params.showProbes
         scene.add(probesHelper)
-        capturing(() => probes.update(renderer, scene))
+        capturing(() => probes.update(renderer, params.enabled ? scene : defaultRoom))
         setDiffuse()
       }
 
@@ -791,7 +798,7 @@
           }
         })
       }
-      const refreshes = { sliced: refreshSlice, 'two frames': refreshInTwo, 'every frame': refreshWhole }
+      const refreshes = { 'every frame': refreshWhole, 'two frames': refreshInTwo, 'many frames': refreshSlice }
 
       // ---- First light: the room captured three times, each seeing the walls lit by the one before ----
 
@@ -846,13 +853,32 @@
 
       // ---- GUI ----
 
+      function setIntensities() {
+        for (const material of roomMaterials) material.envMapIntensity = params.enabled ? params.bounce : 0
+        for (const material of figureMaterials) material.envMapIntensity = params.enabled ? 1 : DEFAULT_ROOM_INTENSITY
+      }
+      // Into the textures and probes the figure already reads, so no material rebuilds
+      function setEnabled() {
+        cancelRefresh()
+        setIntensities()
+        if (params.enabled) {
+          // twice: the first capture's walls still bounce the default room
+          refreshWhole(live)
+          refreshWhole(live)
+        } else {
+          generator.fromScene(defaultRoom, 0.04, CAPTURE.near, CAPTURE.far, { size: CAPTURE.size, renderTarget: live })
+          probes.update(renderer, defaultRoom)
+        }
+      }
+
       const gui = new GUI({ title: 'Environment lighting' })
-      if (window.innerWidth < 600) gui.close()
+      if (window.innerWidth < 720) gui.close()
+      gui.add(params, 'enabled').name('Enabled').onChange(setEnabled)
       gui.add(params, 'live').name('live updates')
-      gui.add(params, 'diffuse', ['probes', 'PMREM']).name('figure diffuse').onChange(setDiffuse)
-      gui.add(params, 'probes', 1, 5, 1).name('probe count').onFinishChange(setProbes)
-      gui.add(params, 'showProbes').name('show probes').onChange((value) => (probesHelper.visible = value))
       gui.add(params, 'refresh', Object.keys(refreshes)).onChange(cancelRefresh)
+      gui.add(params, 'diffuse', ['probes', 'PMREM']).name('figure diffuse').onChange(setDiffuse)
+      gui.add(params, 'showProbes').name('show probes').onChange((value) => (probesHelper.visible = value))
+      gui.add(params, 'probes', 1, 5, 1).name('probe count').onFinishChange(setProbes)
       gui.add(params, 'framesPerRefresh').name('frames per refresh').disable().listen()
       gui.add(params, 'facesPerSlice', 1, 6, 1).name('faces per slice')
       gui.add(params, 'levelsPerSlice', 1, 6, 1).name('levels per slice')
@@ -862,18 +888,26 @@
           generator.samples = value || null
           cancelRefresh()
         })
-      const lightsFolder = gui.addFolder('Lights')
-      lightsFolder.add(params, 'animate').name('cycle')
-      lightsFolder.add(params, 'door', 0, 1, 0.01).name('garage door').listen()
-      lightsFolder.add(params, 'neons', 0, 2, 0.01).name('neon brightness')
-      const sceneFolder = gui.addFolder('Scene')
-      sceneFolder.add(params, 'finish', Object.keys(FINISHES)).name('figure finish').onChange(setFinish)
+      const sceneFolder = gui.addFolder('Figure')
+      sceneFolder.add(params, 'finish', Object.keys(FINISHES)).name('finish').onChange(setFinish)
       sceneFolder.add(params, 'spin', 0, 12, 0.1).name('turntable (turns/min)')
       sceneFolder
         .add(params, 'bounce', 0, 1, 0.01)
         .name('room bounce')
-        .onChange((value) => roomMaterials.forEach((material) => (material.envMapIntensity = value)))
+        .onChange(setIntensities)
       sceneFolder.add(params, 'exposure', 0.2, 3, 0.01).onChange((value) => (renderer.toneMappingExposure = value))
+
+      // The panel shows a few of the GUI's controls; P swaps it for the GUI
+      const panel = new ControlPanel(gui)
+      panel.add(params, 'enabled')
+      panel.add(params, 'live')
+      panel.add(params, 'refresh')
+      panel.add(params, 'diffuse')
+      panel.add(params, 'showProbes')
+      panel.add(params, 'probes')
+      panel.title('Figure')
+      panel.add(params, 'finish')
+      panel.add(params, 'spin')
 
       // ---- Loop ----
 
@@ -893,7 +927,7 @@
         controls.update(delta)
         sun.shadow.needsUpdate = true
         pipeline.render()
-        if (params.live) refreshes[params.refresh](live)
+        if (params.enabled && params.live) refreshes[params.refresh](live)
         stats.update()
         renderer.resolveTimestampsAsync('compute')
         renderer.resolveTimestampsAsync('render')

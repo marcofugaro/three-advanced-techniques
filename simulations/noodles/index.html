@@ -163,7 +163,10 @@
       await rebuild()
 
       lab.onFrame((delta) => noodles?.update(lab.renderer, delta))
-      lab.onReset(() => noodles?.reset())
+      lab.onReset(() => {
+        params.seed++
+        rebuild()
+      })
       // A thickness from a particle: on the noodle, not beside it.
       const reach = () => ({ radius: params.thickness })
       lab.onGrab({
@@ -178,17 +181,6 @@
       drop.add(params, 'length', 1, 10, 0.01).name('length (m)').onFinishChange(rebuild)
       drop.add(params, 'thickness', 0.02, 0.3, 0.005).name('thickness (m)').onFinishChange(rebuild)
       drop.add(params, 'particles', 6, 64, 1).name('particles each').onFinishChange(rebuild)
-      drop
-        .add(
-          {
-            dropNew() {
-              params.seed++
-              rebuild()
-            },
-          },
-          'dropNew',
-        )
-        .name('Drop new noodles')
 
       const live = () => noodles && applySettings(noodles)
       const simulation = lab.gui.addFolder('Simulation')
@@ -200,6 +192,20 @@
       simulation.add(params, 'numSubsteps', 4, 30, 1).name('substeps').onChange(live)
       simulation.add(params, 'timeScale', 0, 2, 0.05).name('time scale').onChange(live)
       simulation.add(params, 'capsules').name('show capsules').onChange(syncHelper)
+
+      // The panel shows a few of the GUI's controls; P swaps it for the GUI
+      const panel = lab.panel
+      panel.add(lab, 'reset')
+      panel.title('Drop')
+      panel.add(params, 'count')
+      panel.add(params, 'length')
+      panel.add(params, 'thickness')
+      panel.title('Simulation')
+      panel.add(params, 'bendingCompliance')
+      panel.add(params, 'bendingPlasticity')
+      panel.add(params, 'contactFriction')
+      panel.add(params, 'timeScale')
+      panel.add(params, 'capsules')
 
       lab.ready()
     </script>

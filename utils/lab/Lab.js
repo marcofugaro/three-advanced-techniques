@@ -20,10 +20,12 @@ import GUI from 'lil-gui'
 import Stats from 'stats-gl'
 import { xeGTAO } from '../../rendering/ambient-occlusion/XeGTAONode.js'
 import { taau } from '../../rendering/taau/TAAUNode.js'
+import { ControlPanel } from '../ControlPanel.js'
 
 /**
  * Lab — the stage the simulation examples share: a steel lab bench in a bright, plain room under a soft overhead light,
- * rimmed from behind, with ambient occlusion, an orbiting camera, a GUI, stats, a loading screen and pointer grabbing.
+ * rimmed from behind, with ambient occlusion, an orbiting camera, a control panel over a hidden GUI (P shows it),
+ * stats, a loading screen and pointer grabbing.
  * It holds no simulation: an example adds its own, colliding with the bench through `colliders` and `ground`.
  *
  *   const lab = await Lab.create({ title: 'Noodles', scale: 4 })
@@ -39,6 +41,7 @@ import { taau } from '../../rendering/taau/TAAUNode.js'
  *   })
  *   lab.onReset(() => noodles.reset())               // R, and the GUI's Drop again
  *   lab.onFrame((delta) => noodles.update(lab.renderer, delta))
+ *   lab.panel.add(lab, 'reset')                       // the panel shows the GUI's controls the example picks
  *   lab.ready()                                       // View and Resolution join the GUI; the loading screen fades out
  *
  * Metres, y up. The bench's top is centred on the origin at y = 0, its long side along x, and the floor is
@@ -115,6 +118,8 @@ export class Lab {
   controls
   /** @type {GUI} */
   gui
+  /** The few of the GUI's controls shown over the scene; P swaps it for the GUI. @type {ControlPanel} */
+  panel
   /** The overhead light. @type {THREE.DirectionalLight} */
   light
   /** The rim light, low behind the bench; hidden at an intensity of 0. @type {THREE.DirectionalLight} */
@@ -295,7 +300,9 @@ export class Lab {
     this.renderer = renderer
 
     const canTime = renderer.hasFeature('timestamp-query')
-    this.stats = new Stats({ trackGPU: canTime, trackCPT: canTime })
+    this.stats = new Stats({ trackGPU: canTime, trackCPT: canTime, samplesLog: 3600 })
+    // A 60 FPS first reading starts the FPS graph's scale at 0–60.
+    this.stats.averageFps.logs.push(60)
     document.body.appendChild(this.stats.dom)
     this.stats.init(renderer)
 
@@ -353,8 +360,9 @@ export class Lab {
     this.#createPipeline()
 
     this.gui = new GUI({ title })
-    if (window.innerWidth < 600) this.gui.close()
+    if (window.innerWidth < 720) this.gui.close()
     this.gui.add(this, 'reset').name('Drop again (R)')
+    this.panel = new ControlPanel(this.gui, { title })
 
     this.#listen()
     this.timer.connect(document)

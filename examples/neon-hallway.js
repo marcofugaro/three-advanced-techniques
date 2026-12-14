@@ -1000,7 +1000,7 @@ function setWidth(width) {
 }
 
 const gui = new GUI({ title: 'Neon Hallway' })
-if (window.innerWidth < 600) gui.close()
+if (window.innerWidth < 720) gui.close()
 // Debug shows the GUI and stats-gl, and orbits and zooms freely; outside it the camera follows the mouse or the tilt.
 // GPU timestamps only while the stats show.
 function setDebug(enabled) {

@@ -90,6 +90,7 @@
       import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js'
       import GUI from 'lil-gui'
       import Stats from 'stats-gl'
+      import { ControlPanel } from '../../utils/ControlPanel.js'
       import { bloom } from '../bloom/BloomNode.js'
       import { taau } from '../taau/TAAUNode.js'
       import { xeGTAO } from '../ambient-occlusion/XeGTAONode.js'
@@ -100,6 +101,7 @@
 
       const params = {
         reflections: true,
+        environmentProbe: true, // the captured street in reflections, where SSR finds nothing
         exposure: 1,
         paintRoughness: 0.045, // three's floor
         sky: 1,
@@ -107,7 +109,7 @@
         fog: 0.018,
         lamps: 150, // candela: the key, and the lanterns' and their pools' scale
         windows: 1,
-        neon: 1,
+        neon: 1.5,
         environment: 1,
         wetness: 1,
         waterLevel: 0.34,
@@ -177,7 +179,9 @@
       document.body.appendChild(renderer.domElement)
       await renderer.init()
 
-      const stats = new Stats({ trackGPU: renderer.hasFeature('timestamp-query') })
+      const stats = new Stats({ trackGPU: renderer.hasFeature('timestamp-query'), samplesLog: 3600 })
+      // A 60 FPS first reading starts the FPS graph's scale at 0–60.
+      stats.averageFps.logs.push(60)
       document.body.appendChild(stats.dom)
       stats.init(renderer)
 
@@ -364,6 +368,11 @@
       }
       const pools = lampPools(lampLevel, windows)
 
+      // The environment probe in every surface's reflection, 1 or 0: scaled from the GI hook, which three runs once its
+      // environment node has added it
+      const probeReflection = uniform(params.environmentProbe ? 1 : 0)
+      const scaleReflection = (builder) => builder.context.radiance.mulAssign(probeReflection)
+
       // The street's and the buildings' ambient: the blue-hour sky in place of the capture's diffuse, which holds only at
       // the probe, where the café's glass fills half its view. Less of it at street level, where the facades hide the
       // sky. The capture still gives them their specular.
@@ -374,6 +383,7 @@
           // Built inside the lighting context, the only place iblIrradiance exists; three lights the diffuse with it and
           // the GI alike, so fill − iblIrradiance swaps one for the other.
           const replacement = Fn((builder) => {
+            scaleReflection(builder)
             const facing = mix(0.2, 1, normalWorld.y.mul(0.5).add(0.5))
             const open = mix(0.35, 1, smoothstep(0, 14, positionWorld.y))
             const fill = SKY_FILL.mul(facing).mul(open).mul(skyLight).mul(materialEnvIntensity)
@@ -1589,21 +1599,41 @@
       function relight() {
         car.visible = false
         key.shadow.needsUpdate = true
+        probeReflection.value = 1 // the capture is what the probe holds, whatever the switch says
         for (let i = 0; i < 2; i++) {
           environment = generator.fromScene(scene, 0, probe.near, probe.far, { ...probe, renderTarget: environment })
           scene.environment = environment.texture
         }
         probes.update(renderer, scene)
+        probeReflection.value = params.environmentProbe ? 1 : 0
         car.visible = true
         key.shadow.needsUpdate = true
       }
 
       await loading.stage('Lighting the street…')
       relight()
+      const carAmbient = context({
+        getGI: (inputNode, builder) => {
+          if (builder.material.isMeshStandardNodeMaterial !== true) return inputNode
+          const irradiance = probes.irradianceContext.value.getGI(inputNode, builder)
+          return Fn((builder) => {
+            scaleReflection(builder)
+            return irradiance
+          })()
+        },
+      })
       for (const material of carMaterials) {
-        material.contextNode = probes.irradianceContext
+        material.contextNode = carAmbient
         material.needsUpdate = true
       }
+      // The glass keeps the PMREM's irradiance: the hook only scales its reflection
+      carGlass.contextNode = context({
+        getGI: (inputNode, builder) =>
+          Fn((builder) => {
+            scaleReflection(builder)
+            return vec3(0)
+          })(),
+      })
       scene.environmentIntensity = params.environment
 
       // ---- Ambient occlusion, rendering/ambient-occlusion's: XeGTAO on an opaque prepass, darkening the ambient light ----
@@ -1667,7 +1697,7 @@
         // Two pyramid levels under the cone of three's floor, 0.045, whose blur would soften HOTEL and the lanterns in
         // the far puddles: the cone of roughness ≈ 0.022
         lodBias: -2,
-        smear: 1.5,
+        smear: 1,
         smearTaps: 8,
       })
 
@@ -1683,13 +1713,14 @@
       // approximates.
       const streetBox = new THREE.Box3(new THREE.Vector3(STREET_X[0], -0.5, FAR_FACADE_Z), new THREE.Vector3(STREET_X[1], 60, NEAR_FACADE_Z))
       const projected = { environmentRotation: scene.environmentRotation, environmentBox: streetBox, environmentPosition: probe.position }
-      const occludedIntensity = occluded.mul(environmentIntensity)
+      const probeIntensity = environmentIntensity.mul(probeReflection)
+      const occludedIntensity = occluded.mul(probeIntensity)
       const renderedSpecular = ssrEnvironmentSpecular(reflections, scene.environment, {
         environmentIntensity: occludedIntensity,
         environmentRotation: scene.environmentRotation,
       }).rgb
       const boxSpecular = ssrEnvironmentSpecular(reflections, scene.environment, { environmentIntensity: occludedIntensity, ...projected }).rgb
-      const delta = ssrReflectionDelta(reflections, scene.environment, { environmentIntensity, ...projected }).rgb
+      const delta = ssrReflectionDelta(reflections, scene.environment, { environmentIntensity: probeIntensity, ...projected }).rgb
       const boxed = sceneColor.rgb.sub(renderedSpecular).add(boxSpecular)
       const withSSR = vec4(boxed.add(fresnel.mul(delta).mul(occluded)).max(0), 1)
       // The box-projected environment alone, from the G-buffer: it runs none of SSR's passes.
@@ -1781,6 +1812,7 @@
 
       const gui = new GUI({ title: 'Screen-space reflections' }).close()
       gui.add(params, 'reflections').onChange(setOutput)
+      gui.add(params, 'environmentProbe').name('environment probe').onChange((value) => (probeReflection.value = value ? 1 : 0))
       gui.add(params, 'exposure', 0.2, 3, 0.01).onChange((value) => (renderer.toneMappingExposure = value))
       gui.add(params, 'paintRoughness', 0.045, 0.5, 0.005).name('paint roughness').onChange((value) => (carPaint.roughness = value))
       const view = {
@@ -1851,9 +1883,17 @@
       blur.add(reflections.blurScale, 'value', 0, 4, 0.01).name('scale')
       blur.add(reflections.blurShare, 'value', 0, 1, 0.01).name('receiver share')
       blur.add(reflections, 'blurLevels', 2, 8, 1).name('levels')
-      blur.add(reflections.smear, 'value', 0, 4, 0.01).name('smear')
+      blur.add(reflections.smear, 'value', 0, 1, 0.01).name('smear')
       blur.add(reflections.smearTaps, 'value', 1, 8, 1).name('smear taps')
       blur.add(reflections.smearMaxAspect, 'value', 1, 32, 0.1).name('max aspect')
+
+      // The panel shows a few of the GUI's controls; P swaps it for the GUI
+      const panel = new ControlPanel(gui)
+      panel.add(params, 'reflections', 'Enabled')
+      panel.add(params, 'environmentProbe', 'Environment probe')
+      panel.title('Blur')
+      panel.add(reflections.blurScale, 'value')
+      panel.add(reflections.smear, 'value')
 
       window.addEventListener('resize', resize)
       controls.addEventListener('start', () => (touched = true))

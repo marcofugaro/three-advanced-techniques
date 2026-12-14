@@ -24,7 +24,12 @@ Advanced three.js WebGPU techniques, written in TSL and shipped as plain ES modu
 - `utils/`: the examples' `loading.js` (the `<loading-screen>` every page that downloads assets shows), not shipped,
   and `GPUTierDetector.js`, shipped and imported by path
   (`three-advanced-techniques/utils/GPUTierDetector.js`). `compileQuad.js`, shipped, is the rendering techniques' shared
-  helper: a helper more than one technique imports lives here, not in each technique's `utils/`.
+  helper: a helper more than one technique imports lives here, not in each technique's `utils/`. `ControlPanel.js`, not
+  shipped, is the demos' control panel.
+- Every demo with a GUI shows a `ControlPanel` (`utils/ControlPanel.js`, styled like the website's example card) of at
+  most 10 of its lil-gui controls, which the user picks per demo: ask before adding or removing one. lil-gui stays
+  hidden behind P. The Lab pages add theirs to `lab.panel`. Neon Hallway and Discobulus have
+  no panel: their P debug mode shows lil-gui.
 - Every demo page writes its import map inline, mapping only the packages its modules import.
 - `examples/`: demos, each one HTML file and one JS file (`worm-monster.html` and `worm-monster.js`).
   - `examples/utils/`: the examples' helpers, not shipped in the package (`BodyField.js`, `FieldAttractor.js`).

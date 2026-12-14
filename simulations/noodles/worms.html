@@ -275,7 +275,10 @@
       await rebuild()
 
       lab.onFrame((delta) => worms?.update(lab.renderer, delta))
-      lab.onReset(() => worms?.reset())
+      lab.onReset(() => {
+        params.seed++
+        rebuild()
+      })
       // Where a click would blast.
       const CROSSHAIR = { hover: 'crosshair', drag: 'crosshair' }
       // A thickness from a particle: on the worm, not beside it.
@@ -293,24 +296,24 @@
       })
 
       lab.gui.add(params, 'tool', ['Grab', 'Blast'])
-      lab.gui.add({ collapse: () => worms?.collapse() }, 'collapse').name('Knock all loose')
+      const knockLoose = lab.gui.add({ collapse: () => worms?.collapse() }, 'collapse').name('Knock all loose')
 
       const simulation = lab.gui.addFolder('Simulation')
       simulation.add(params, 'count', 4, 200, 1).onFinishChange(rebuild)
-      simulation.add(params, 'lengthMin', 0.2, 1.5, 0.01).name('shortest (m)').onFinishChange(rebuild)
-      simulation.add(params, 'lengthMax', 0.2, 1.5, 0.01).name('longest (m)').onFinishChange(rebuild)
-      simulation.add(params, 'thickness', 0.02, 0.1, 0.001).name('thickness (m)').onFinishChange(rebuild)
-      simulation
-        .add(
-          {
-            dropNew() {
-              params.seed++
-              rebuild()
-            },
-          },
-          'dropNew',
-        )
-        .name('Drop new worms')
+      // Both lengths at once, in the same ratio.
+      const size = {
+        get length() {
+          return params.lengthMax
+        },
+        set length(value) {
+          params.lengthMin *= value / params.lengthMax
+          params.lengthMax = value
+        },
+      }
+      simulation.add(size, 'length', 0.3, 2, 0.01).name('length').listen().onFinishChange(rebuild)
+      simulation.add(params, 'lengthMin', 0.2, 2, 0.01).name('shortest').listen().onFinishChange(rebuild)
+      simulation.add(params, 'lengthMax', 0.2, 2, 0.01).name('longest').listen().onFinishChange(rebuild)
+      simulation.add(params, 'thickness', 0.02, 0.1, 0.001).name('thickness').onFinishChange(rebuild)
 
       const live = () => worms && applySettings(worms)
       const gait = lab.gui.addFolder('Gait')
@@ -323,6 +326,21 @@
       gait.add(params, 'wander').onChange(live)
       gait.add(params, 'timeScale', 0, 2, 0.05).name('time scale').onChange(live)
       gait.add(params, 'capsules').name('show capsules').onChange(syncHelper)
+
+      // The panel shows a few of the GUI's controls; P swaps it for the GUI
+      const panel = lab.panel
+      panel.add(params, 'tool', { label: 'On Click' })
+      panel.add(knockLoose)
+      panel.add(lab, 'reset')
+      panel.title('Worms')
+      panel.add(params, 'count')
+      panel.add(size, 'length')
+      panel.add(params, 'thickness')
+      panel.title('Gait')
+      panel.add(params, 'frequency')
+      panel.add(params, 'amplitude')
+      panel.add(params, 'temperature')
+      panel.add(params, 'peristalsis')
 
       lab.ready()
     </script>

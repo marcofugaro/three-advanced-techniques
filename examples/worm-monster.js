@@ -8152,7 +8152,9 @@ const governable = !navigator.webdriver || urlKeys.includes('monitorPerformance'
 let governed = false // the governor ran last frame
 
 const canTime = renderer.hasFeature('timestamp-query')
-const stats = new Stats({ trackGPU: canTime, trackCPT: canTime })
+const stats = new Stats({ trackGPU: canTime, trackCPT: canTime, samplesLog: 3600 })
+// A 60 FPS first reading starts the FPS graph's scale at 0–60.
+stats.averageFps.logs.push(60)
 document.body.appendChild(stats.dom)
 stats.init(renderer)
 

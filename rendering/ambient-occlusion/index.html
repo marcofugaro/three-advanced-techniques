@@ -70,6 +70,7 @@
       import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js'
       import GUI from 'lil-gui'
       import Stats from 'stats-gl'
+      import { ControlPanel } from '../../utils/ControlPanel.js'
       import { syncUnjitteredProjection, taau } from '../taau/TAAUNode.js'
       import { xeGTAO } from './XeGTAONode.js'
 
@@ -101,7 +102,9 @@
       document.body.appendChild(renderer.domElement)
       await renderer.init()
 
-      const stats = new Stats({ trackGPU: renderer.hasFeature('timestamp-query') })
+      const stats = new Stats({ trackGPU: renderer.hasFeature('timestamp-query'), samplesLog: 3600 })
+      // A 60 FPS first reading starts the FPS graph's scale at 0–60.
+      stats.averageFps.logs.push(60)
       document.body.appendChild(stats.dom)
       stats.init(renderer)
 
@@ -364,13 +367,14 @@
       setOutput()
 
       const gui = new GUI({ title: 'Ambient occlusion' })
-      if (window.innerWidth < 600) gui.close()
+      if (window.innerWidth < 720) gui.close()
       gui.add(params, 'ao').name('ambient occlusion').onChange(setOutput)
       gui.add(params, 'view', ['beauty', 'occlusion']).onChange(setOutput)
       gui.add(occlusion.radius, 'value', 0.05, 1, 0.01).name('radius (m)')
       gui.add(occlusion.intensity, 'value', 0, 1, 0.01).name('intensity')
       gui.add(occlusion.power, 'value', 0.5, 4, 0.05).name('power')
       gui.add(params, 'aoResolution', 0.25, 1, 0.25).name('resolution').onChange(setSampling)
+      gui.add(occlusion, 'denoise')
       gui.add(occlusion, 'temporalAccumulation').name('temporal accumulation')
       gui.add(occlusion, 'motionSliceCount', 2, 4, 1).name('slices in motion')
       const field = gui.addFolder('Hexagons')
@@ -382,6 +386,19 @@
       shadow.add(key.shadow, 'bias', -0.005, 0.005, 0.0001)
       shadow.add(key.shadow, 'normalBias', 0, 0.1, 0.001).name('normal bias')
       shadow.add(params, 'shadowMapSize', [512, 1024, 2048, 4096]).name('map size').onChange((value) => key.shadow.mapSize.setScalar(value))
+
+      // The panel shows a few of the GUI's controls; P swaps it for the GUI
+      const panel = new ControlPanel(gui)
+      panel.add(params, 'ao', 'Enabled')
+      panel.add(params, 'view')
+      panel.add(occlusion.radius, 'value')
+      panel.add(occlusion.intensity, 'value')
+      panel.add(occlusion.power, 'value')
+      panel.add(params, 'aoResolution')
+      panel.add(occlusion, 'denoise')
+      panel.add(occlusion, 'temporalAccumulation')
+      panel.title('Shadow')
+      panel.add(key.shadow, 'radius')
 
       await loading.stage('Compiling shaders…')
       await taauNode.compileAsync(renderer)

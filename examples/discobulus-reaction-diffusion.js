@@ -5377,7 +5377,7 @@ const breakdown = new LightingBreakdown()
 const gui = new GUI({ title: 'Discobolus' })
 // Shown in debug alone, from the start
 gui.show(params.debug)
-if (innerWidth < 600) gui.close()
+if (innerWidth < 720) gui.close()
 // The keyboard back to the page after each edit, for P, R and Esc
 gui.onFinishChange(() => document.activeElement?.blur())
 

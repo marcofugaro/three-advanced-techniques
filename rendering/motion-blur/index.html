@@ -42,6 +42,7 @@
       import { SkyMesh } from 'three/addons/objects/SkyMesh.js'
       import GUI from 'lil-gui'
       import Stats from 'stats-gl'
+      import { ControlPanel } from '../../utils/ControlPanel.js'
       import { taau } from '../taau/TAAUNode.js'
       import { motionBlur } from './MotionBlurNode.js'
 
@@ -70,7 +71,9 @@
       document.body.appendChild(renderer.domElement)
       await renderer.init()
 
-      const stats = new Stats({ trackGPU: renderer.hasFeature('timestamp-query') })
+      const stats = new Stats({ trackGPU: renderer.hasFeature('timestamp-query'), samplesLog: 3600 })
+      // A 60 FPS first reading starts the FPS graph's scale at 0–60.
+      stats.averageFps.logs.push(60)
       document.body.appendChild(stats.dom)
       stats.init(renderer)
 
@@ -311,7 +314,7 @@
       // ---- GUI ----
 
       const gui = new GUI({ title: 'Motion blur' })
-      if (window.innerWidth < 600) gui.close()
+      if (window.innerWidth < 720) gui.close()
       gui.add(params, 'blur').onChange(setOutput)
       gui.add(blurred, 'shutterAngle', 0, 360, 1).name('shutter angle')
       gui.add(blurred, 'targetFrameRate', 0, 120, 1).name('target frame rate')
@@ -322,6 +325,13 @@
       motion.add(params, 'wheel', 0, 12, 0.1).name('wheel (turns/s)')
       motion.add(params, 'pinwheel', 0, 6, 0.01).name('pinwheel (turns/s)')
       motion.add(params, 'finish', Object.keys(FINISHES)).name('runner finish').onChange(setFinish)
+
+      // The panel shows a few of the GUI's controls; P swaps it for the GUI
+      const panel = new ControlPanel(gui)
+      panel.add(params, 'blur', 'Enabled')
+      panel.add(blurred, 'shutterAngle')
+      panel.title('Motion')
+      panel.add(params, 'pace')
 
       // ---- Loop ----
 

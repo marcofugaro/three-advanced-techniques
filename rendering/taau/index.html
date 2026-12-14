@@ -97,6 +97,7 @@
       import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js'
       import GUI from 'lil-gui'
       import Stats from 'stats-gl'
+      import { ControlPanel } from '../../utils/ControlPanel.js'
       import { syncUnjitteredProjection, taau } from './TAAUNode.js'
 
       // ---- A seamless backdrop in the sun: a pendulum wave on wires thinner than a pixel, a chrome sphere, a string sculpture ----
@@ -123,7 +124,9 @@
       document.body.appendChild(renderer.domElement)
       await renderer.init()
 
-      const stats = new Stats({ trackGPU: renderer.hasFeature('timestamp-query') })
+      const stats = new Stats({ trackGPU: renderer.hasFeature('timestamp-query'), samplesLog: 3600 })
+      // A 60 FPS first reading starts the FPS graph's scale at 0–60.
+      stats.averageFps.logs.push(60)
       document.body.appendChild(stats.dom)
       stats.init(renderer)
 
@@ -483,10 +486,16 @@
       // ---- GUI ----
 
       const gui = new GUI({ title: 'TAAU' })
-      if (window.innerWidth < 600) gui.close()
+      if (window.innerWidth < 720) gui.close()
       gui.add(params, 'swing', 0, 2, 0.01).name('pendulum speed')
       gui.add(params, 'spin', 0, 1, 0.01).name('sculpture spin')
       gui.add(params, 'drift', 0, 1, 0.01).name('camera drift')
+
+      // The panel shows a few of the GUI's controls; P swaps it for the GUI
+      const panel = new ControlPanel(gui, { open: false })
+      panel.add(params, 'swing')
+      panel.add(params, 'spin')
+      panel.add(params, 'drift')
 
       // ---- Loop ----
 

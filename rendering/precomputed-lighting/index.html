@@ -100,6 +100,7 @@
       import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js'
       import GUI from 'lil-gui'
       import Stats from 'stats-gl'
+      import { ControlPanel } from '../../utils/ControlPanel.js'
       import { taau } from '../taau/TAAUNode.js'
       import { RectAreaLightShadow } from '../area-light/RectAreaLightShadow.js'
       import { VISIBILITY_MASKS_FORMAT, SelfShadowVisibilityMasks } from './SelfShadowVisibilityMasks.js'
@@ -126,7 +127,7 @@
         occlusion: true,
         // the floor's and the platter's, baked in the turntable's frame: right while the statuette turns about y alone
         contactOcclusion: true,
-        turntable: 0.1, // rad/s
+        turntable: 0.05, // rad/s
         bounces: 2,
         softness: 1.5, // cm
         key: 100,
@@ -150,7 +151,9 @@
 
       // The GPU's render passes, and in CPT the computes: the masks, the transfer, the bounce
       const timestamps = renderer.hasFeature('timestamp-query')
-      const stats = new Stats({ trackGPU: timestamps, trackCPT: timestamps })
+      const stats = new Stats({ trackGPU: timestamps, trackCPT: timestamps, samplesLog: 3600 })
+      // A 60 FPS first reading starts the FPS graph's scale at 0–60.
+      stats.averageFps.logs.push(60)
       document.body.appendChild(stats.dom)
       stats.init(renderer)
 
@@ -755,7 +758,7 @@
       // ---- GUI ----
 
       const gui = new GUI({ title: 'Precomputed lighting' })
-      if (window.innerWidth < 600) gui.close()
+      if (window.innerWidth < 720) gui.close()
       // Bakes what index.bake didn't hold, shows it and saves the file, to keep beside the page
       const bakeButton = gui.add({ bake: bakeAndSave }, 'bake').name(`bake (saves ${BAKE_FILE})`)
       // Only the technique shown updates; its visibility then feeds the bounce
@@ -778,7 +781,7 @@
         .add(params, 'shadows')
         .name('rect area light shadows')
         .onChange((on) => shadows.forEach((shadow) => (shadow.enabled = on)))
-      gui.add(params, 'turntable', 0, 1.5, 0.01).name('turntable (rad/s)')
+      gui.add(params, 'turntable', 0, 1, 0.01).name('turntable (rad/s)')
 
       // The masks' spread over the surface while the statuette turns, at σ = softness: 'clustered' one gather built in
       // workers for that σ, an approximation (0.3 ms of the mini's GPU; the starting softness's built as the page
@@ -846,6 +849,18 @@
       lights.add(params, 'fill', 0, 20, 0.1).onChange((value) => (fill.intensity = value))
       lights.add(params, 'exposure', 0.2, 3, 0.01).onChange((value) => (renderer.toneMappingExposure = value))
 
+      // The panel shows a few of the GUI's controls; P swaps it for the GUI
+      const panel = new ControlPanel(gui)
+      panel.add(params, 'radiosity')
+      panel.add(params, 'selfShadow')
+      panel.add(params, 'selfShadowType')
+      panel.add(params, 'occlusion')
+      panel.add(params, 'contactOcclusion')
+      panel.add(params, 'shadows', 'Area light shadows')
+      panel.title('Scene')
+      panel.add(params, 'animateLights')
+      panel.add(params, 'turntable')
+
       // ---- Loop ----
 
       await loading.stage('Compiling shaders…')
@@ -865,8 +880,9 @@
         }
         turntable.updateMatrixWorld()
         // the self-shadow writes the visibility the radiosity's compute then reads
-        const selfShadow =
-          params.selfShadow && { 'visibility masks': masks, 'radiance transfer': transfer }[params.selfShadowType]
+        const selfShadow = params.selfShadow
+          ? { 'visibility masks': masks, 'radiance transfer': transfer }[params.selfShadowType]
+          : null
         if (selfShadow?.update(renderer)) radiosity.needsUpdate = true
         if (params.radiosity) radiosity.update(renderer)
         controls.update()
