@@ -3,7 +3,7 @@
  *
  * Beginning and ending a render pass takes the CPU and the GPU as long as drawing thousands of pixels, however small its
  * target: a blur's levels or a mip pyramid cost more in passes than in pixels. As dispatches of one compute pass, only
- * their pixels are left. Where there is no compute (a WebGL backend), the same shader draws each as a quad.
+ * their pixels are left. WebGPU only.
  *
  *   const halved = new TexturePass({
  *     name: 'Halved',
@@ -31,8 +31,6 @@ const NO_CAMERA = { getUV: (node) => (node.isCubeTextureNode === true ? vec3(0) 
 
 const _quadMesh = /* @__PURE__ */ new QuadMesh()
 let _rendererState
-
-const isKernel = (renderer, pass) => pass.quad === false && renderer.backend.isWebGPUBackend === true
 
 /** Reads whatever texture another texture node holds, without the pass that renders it. */
 class DetachedTextureNode extends TextureNode {
@@ -199,9 +197,9 @@ export class TexturePass {
 /** Runs `passes` in order, neighbouring kernels in one compute pass. */
 export function runPasses(renderer, passes) {
   for (let i = 0; i < passes.length; ) {
-    const kernel = isKernel(renderer, passes[i])
+    const kernel = !passes[i].quad
     let end = i + 1
-    while (end < passes.length && isKernel(renderer, passes[end]) === kernel) end++
+    while (end < passes.length && !passes[end].quad === kernel) end++
     const run = passes.slice(i, end)
     if (kernel) dispatchPasses(renderer, run)
     else drawPasses(renderer, run)
@@ -231,8 +229,8 @@ function drawPasses(renderer, passes) {
 /** Compiles those of `passes` not compiled or run yet. Render and compile nothing else until it settles. */
 export async function compilePasses(renderer, passes) {
   const due = passes.filter((pass) => !pass.ready)
-  const dispatched = due.filter((pass) => isKernel(renderer, pass))
-  const drawn = due.filter((pass) => !isKernel(renderer, pass))
+  const dispatched = due.filter((pass) => !pass.quad)
+  const drawn = due.filter((pass) => pass.quad)
   const compiles = drawn.map(async (pass) => {
     const material = pass._quad()
     await compileQuad(renderer, _quadMesh, material, pass.target, pass.mip)

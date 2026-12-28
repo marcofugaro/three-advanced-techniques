@@ -56,7 +56,7 @@ The usual ray march steps along each reflected ray, reading the depth buffer eve
 - **It skips what you won't see.** Pixels too rough or too faint to reflect take the environment map instead.
 - **Optional half resolution.** `resolutionScale: 0.5` traces a quarter of the pixels.
 - **Small blur passes.** The blur runs at half resolution and below, a few passes each smaller than the last.
-- **All in one go.** The GPU spends time starting and ending every pass, however small. On WebGPU the trace and the blur run back to back inside a single compute pass, so that's paid once.
+- **All in one go.** The GPU spends time starting and ending every pass, however small. The trace and the blur run back to back inside a single compute pass, so that's paid once.
 
 ## What it improves
 

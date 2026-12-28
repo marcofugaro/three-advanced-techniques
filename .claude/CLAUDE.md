@@ -55,6 +55,7 @@ Advanced three.js WebGPU techniques, written in TSL and shipped as plain ES modu
   labels) in plain words a three.js user without a graphics background can follow: what it looks like or what it buys
   first, how it works after. Leave graphics jargon out where the sentence works without it (cube faces, mip levels,
   PMREM, texels, σ, bands), or explain it where it first appears. Technique and module names stay as they are.
+- Support only the WebGPU backend: no WebGL fallbacks.
 - Each module opens with a short usage snippet.
 - IMPORTANT: Each main module (one the package entry re-exports) has a `.d.ts` beside it that declares only its
   public, user-facing API: its exports, constructor options, and the members users read, set or call. Leave out
