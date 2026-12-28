@@ -48,7 +48,7 @@
  *
  *   const prePass = pass(scene, camera)
  *   prePass.transparent = false
- *   prePass.contextNode = context({ getAO: null })
+ *   prePass.contextNode = context({ ao: null })
  *   const aoPass = xeGTAO(prePass.getTextureNode('depth'), camera)
  *   scenePass.contextNode = builtinAOContext(aoPass.getMaterialAONode())
  *
@@ -433,8 +433,8 @@ class XeGTAONode extends Node {
     this.#maskTargets = [0, 1].map((i) => createTarget(`XeGTAO.Change${i}`, RGFormat, HalfFloatType))
     this.#maskTargets[0].texture.minFilter = this.#maskTargets[0].texture.magFilter = LinearFilter
 
-    // The quads render inside the consumer's pass and inherit its context: keep its getAO out of them.
-    const contextNode = context({ getAO: null })
+    // The quads render inside the consumer's pass and inherit its context: keep its AO out of them.
+    const contextNode = context({ ao: null })
     const material = (name) => Object.assign(new NodeMaterial(), { name, contextNode })
     this.#materials = {
       prefilter: material('XeGTAO.Prefilter'),

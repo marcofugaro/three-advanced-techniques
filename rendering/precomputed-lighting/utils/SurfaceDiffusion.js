@@ -68,7 +68,7 @@ import {
   unpackHalf2x16,
   vec4,
 } from 'three/tsl'
-import { executeWorker } from './executeWorker.js'
+import { executeWorker } from '../../../utils/executeWorker.js'
 import { PACKED_VERTICES, ROW_GROUP, fromHalfBits } from './SurfaceDiffusion.worker.js'
 
 const NAME = 'SurfaceDiffusion'

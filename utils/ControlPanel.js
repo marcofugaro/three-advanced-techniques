@@ -11,6 +11,7 @@
 //   panel.add(params, 'speed', { label: 'Pendulum speed' })
 //   panel.title('Scene')                                   // a heading over the controls after it
 //   panel.add(params, 'scene')
+//   panel.separator()                                      // a line between the controls before and after it
 //
 // A ranged number gets a slider, a boolean a checkbox, options a picker (segments when they're few and short, a menu
 // otherwise), a color a swatch and a function a button. Each row follows its lil-gui control: its value, show() and
@@ -122,6 +123,13 @@ const STYLE = `
   margin-top: 0;
   padding-top: 0;
   border-top: 0;
+}
+.cp-separator {
+  width: 100%;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  border-top: 1px solid var(--line);
 }
 
 .cp-folder {
@@ -328,6 +336,11 @@ const STYLE = `
 }
 
 /* Picker: menu */
+/* Short of room, a menu beside its label cuts its own text, never the label's */
+.cp-option {
+  grid-template-columns: auto minmax(0, auto);
+  justify-content: space-between;
+}
 .cp-select {
   display: flex;
   align-items: center;
@@ -520,6 +533,8 @@ const CHEVRON =
 // Segments while the options fit one row, a menu past that
 const SEGMENTS_MAX = 4
 const SEGMENTS_MAX_CHARS = 26
+// A menu sits beside its label while the label and the longest option fit one row, under it past that
+const INLINE_MAX_CHARS = 30
 
 let styled = false
 let ids = 0
@@ -644,6 +659,14 @@ export class ControlPanel {
   title(text) {
     this.$folder = null
     this.$body.append(element('div', 'cp-section', { textContent: text }))
+    this.#layout()
+    return this
+  }
+
+  /** A line between the controls before it and those added after it. */
+  separator() {
+    this.$folder = null
+    this.$body.append(element('hr', 'cp-section cp-separator'))
     this.#layout()
     return this
   }
@@ -951,7 +974,8 @@ class OptionRow extends Row {
       this.$items[Math.min(Math.max(to, 0), this.$items.length - 1)].focus()
     })
     this.el.append(this.$control, this.$menu)
-    this.$control.classList.toggle('cp-wide', names.some((name) => name.length > 14))
+    const longest = Math.max(...names.map((name) => name.length))
+    this.$control.classList.toggle('cp-wide', this.label.length + longest > INLINE_MAX_CHARS)
   }
 
   // As a native menu opens: the picked option over the button, its text where the button's was. Where the window's

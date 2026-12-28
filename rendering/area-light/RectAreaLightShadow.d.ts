@@ -39,8 +39,18 @@ export type RectAreaLightShadowDebugView =
 export interface RectAreaLightShadowOptions {
   /** Whether the shadow renders; off, the mask is 1. Default true. */
   enabled?: boolean
-  /** Width and height of the shadow map, in texels. Rebuilds the factor pass. Default 1024. */
+  /**
+   * Width and height, in texels, of the shadow map of the casters that move. It fits round them alone and is redrawn
+   * every frame. Rebuilds the factor pass. Default 1024.
+   */
   mapSize?: number
+  /**
+   * Width and height, in texels, of the shadow map of the casters that stand still, such as walls. It is redrawn only
+   * when something about them or the light changes, so it can be large at little cost: more texels give their shadows
+   * crisper edges, for more memory. Each caster changes map by itself as it starts or stops moving. Rebuilds the
+   * factor pass. Default null: the same as `mapSize`.
+   */
+  stillMapSize?: number | null
   /** The shadow camera's fov, in degrees, until `autoFitShadowCamera` fits it. Default 110. */
   fov?: number
   /** The shadow camera's near plane, until `autoFitShadowCamera` fits it. Also taken as `cameraNear`. Default 0.1. */
@@ -84,9 +94,12 @@ export interface RectAreaLightShadowOptions {
   minCasterThickness?: number
   /** Clips each ray to the caster boxes it crosses: the same shadow, from less of the shadow map. Default true. */
   clipCasterBounds?: boolean
-  /** Slack round each caster box, in metres. Default 0.1. */
+  /**
+   * Slack round each caster box, in metres. It has to cover what a `positionNode` or a displacement map adds to a
+   * caster's own shape. Default 0.1.
+   */
   casterBoundsMargin?: number
-  /** Most boxes the casters are packed into, 1 to 8. Rebuilds the factor pass. Default 4. */
+  /** Most boxes the casters of each shadow map are packed into, 1 to 8. Default 4. */
   maxCasterBoxes?: number
   /**
    * Depth layers the shadow map keeps, 1 or 2. With 2, a caster hidden from the light's centre behind another (a
@@ -128,13 +141,20 @@ export interface RectAreaLightShadowOptions {
   motionVectors?: boolean
   /** Reads and clips the history per surface, so silhouettes don't mix. Default true. */
   edgeAwareHistory?: boolean
-  /** Shortens the history where a moving caster's rays pass, by the caster's speed. Default true. */
+  /**
+   * Shortens the history where a moving caster's shadow falls, by the caster's speed. An instanced or batched mesh
+   * goes by its fastest instance; one with room for more than 10,000 instances, or moved by a compute shader, keeps a
+   * single frame. Default true.
+   */
   dynamicHistory?: boolean
   /** Metres a shadow may lag behind what moves it. Default 0.02. */
   dynamicLagTolerance?: number
-  /** Frames a moving caster's mark lasts, in multiples of the history length it allows; 0 for its own frame. Default 0. */
+  /**
+   * How many frames a spot keeps its short history after a moving shadow has left it, in multiples of that history's
+   * length; at least one. Default 0.
+   */
   dynamicMemory?: number
-  /** `varianceClipGamma` where a moving caster's rays pass. Default 1.5. */
+  /** `varianceClipGamma` where a moving caster's shadow falls. Default 1.5. */
   dynamicVarianceClipGamma?: number
   /** Below this many frames of history, a texel leans on its neighbours; 1 is off. Default 3. */
   shortHistoryLength?: number
@@ -159,9 +179,9 @@ export interface RectAreaLightShadowOptions {
   upsampleDepthBias?: number
   /** Measures skinned, instanced and batched casters in their live pose. Default true. */
   animatedBounds?: boolean
-  /** Re-renders the shadow map every frame; off, only when dirtied. Default true. */
+  /** Keeps the shadow maps up to date; off, one map holds every caster, redrawn only when dirtied. Default true. */
   shadowMapAutoUpdate?: boolean
-  /** Fits the shadow camera to the casters every frame. Default true. */
+  /** Fits each shadow map to its casters every frame; off, one map holds them all. Default true. */
   autoFitShadowCamera?: boolean
   /** Metres the fitted frustum keeps round the casters. Default 0.05. */
   shadowFitPadding?: number
@@ -178,20 +198,22 @@ export interface RectAreaLightShadowOptions {
 export interface RectAreaLightShadowInfo {
   /** Frames whose passes ran. */
   frame: number
-  /** Whether the last frame re-rendered the shadow map. */
+  /** Whether the last frame redrew a shadow map. */
   shadowMapRendered: boolean
+  /** Whether the last frame redrew the still casters' shadow map. */
+  stillMapRendered: boolean
   /** Visible `castShadow` meshes, lines and points. */
   casterCount: number
+  /** Of those, the ones in the still casters' shadow map. */
+  stillCasterCount: number
   /** Caster boxes the rays were clipped to. */
   slotCount: number
   /** Of those, the boxes holding a caster that moved. */
   dynamicSlotCount: number
   /** Most frames of history the fastest moving caster allows; 0 without `dynamicHistory`. */
   dynamicHistoryLength: number
-  /** Frames a moving caster's mark lasts; 0 without `dynamicHistory`. */
+  /** Frames a moving shadow is remembered for where it was, its own included; 0 without `dynamicHistory`. */
   dynamicMemoryLength: number
-  /** Caster boxes the factor pass tests. */
-  compiledSlots: number
 }
 
 export declare class RectAreaLightShadow {
@@ -204,15 +226,20 @@ export declare class RectAreaLightShadow {
   readonly isRectAreaLightShadow: true
   readonly type: 'RectAreaLightShadow'
   readonly light: RectAreaLight
-  /** The light's child, looking down its −z; fitted to the casters every frame with `autoFitShadowCamera`. */
+  /** The light's child, looking down its −z; fitted to the moving casters every frame with `autoFitShadowCamera`. */
   readonly shadowCamera: PerspectiveCamera
+  /** `shadowCamera`'s child, fitted to the still casters. */
+  readonly stillShadowCamera: PerspectiveCamera
   /**
    * The mask the light multiplies by, 1 where lit: for a custom lighting model. With `referenceDepth: 'fragment'` it
    * holds only inside a lit mesh's fragment.
    */
   readonly shadowMaskNode: Node<'float'>
   readonly info: RectAreaLightShadowInfo
-  /** Casters deformed on the GPU (a `positionNode` or a displacement map), taken as moving every frame. */
+  /**
+   * Casters whose shadow changes in a way the CPU can't see, taken as moving every frame: their shadow keeps up, and
+   * keeps less history. A caster that a `positionNode` or a displacement map deforms already has its shadow redrawn.
+   */
   dynamicCasters: Object3D[]
   /**
    * The layers the main camera's prepass draws, in place of the camera's own, or null for the camera's: the receivers,
@@ -226,6 +253,9 @@ export declare class RectAreaLightShadow {
 
   enabled: boolean
   mapSize: number
+  /** `mapSize` until it is given a size of its own, and again once set to null. */
+  get stillMapSize(): number
+  set stillMapSize(size: number | null)
   fov: number
   near: number
   far: number
@@ -332,7 +362,7 @@ export declare class RectAreaLightShadow {
 }
 
 /**
- * Draws a shadow's caster boxes, each in `dynamicColor` when a caster in it moved, and its shadow camera's frustum.
+ * Draws a shadow's caster boxes, each in `dynamicColor` when a caster in it moved, and its shadow cameras' frusta.
  * Add it to the scene's root and call `update()` after each `render()`.
  */
 export declare class RectAreaLightShadowHelper extends LineSegments {
@@ -351,8 +381,9 @@ export declare class RectAreaLightShadowHelper extends LineSegments {
   staticColor: Color
   dynamicColor: Color
   cameraHelper: CameraHelper
+  stillCameraHelper: CameraHelper
 
-  /** Redraws the boxes of the shadow's last `render()` and its frustum. */
+  /** Redraws the boxes of the shadow's last `render()` and the frusta it drew from. */
   update(): void
   dispose(): void
 }

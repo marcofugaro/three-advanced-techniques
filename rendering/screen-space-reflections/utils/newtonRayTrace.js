@@ -1,5 +1,5 @@
 /**
- * newtonRayTrace - the screen-space ray tracer core of SSRNode, as TSL helpers
+ * newtonRayTrace - the screen-space ray tracer core of ReflectionTraceNode, as TSL helpers
  *
  * Every function emits TSL into the current `Fn` stack and takes its per-frame values as nodes, so a reflection or
  * refraction shader can reuse it on any G-buffer. The G-buffer is view space: a linear view depth texture

@@ -78,7 +78,7 @@ import {
   workgroupId,
 } from 'three/tsl'
 import { mergeVerticesFast } from './utils/mergeVerticesFast.js'
-import { weldVertices } from './utils/weldVertices.js'
+import { weldVertices } from '../../utils/weldVertices.js'
 
 // Vertices per block, and the workgroup size of every kernel
 const BLOCK = 64

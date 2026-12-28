@@ -16,8 +16,15 @@ import { RendererUtils } from 'three/webgpu'
 // One queue per renderer, shared by every copy of this module.
 const QUEUE = Symbol.for('three-advanced-techniques.compileQuad')
 
+/** Runs `job`, a function that compiles and returns a promise, after every compile queued on the renderer before it. */
+export function queueCompile(renderer, job) {
+  const run = (renderer[QUEUE] ?? Promise.resolve()).then(job)
+  renderer[QUEUE] = run.catch(() => {})
+  return run
+}
+
 export function compileQuad(renderer, quad, material, target, mip = 0) {
-  const run = (renderer[QUEUE] ?? Promise.resolve()).then(() => {
+  return queueCompile(renderer, () => {
     quad.material = material
     // QuadMesh.render() swaps in its own vertex node, and the draw's cache key hashes it: borrow that node
     let vertexNode = null
@@ -48,6 +55,4 @@ export function compileQuad(renderer, quad, material, target, mip = 0) {
     // the shader builds read the bound target (its formats pick the output type) until the compile settles
     return compiled.finally(restore)
   })
-  renderer[QUEUE] = run.catch(() => {})
-  return run
 }

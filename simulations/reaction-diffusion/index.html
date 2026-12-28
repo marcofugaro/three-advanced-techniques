@@ -8,10 +8,10 @@
     <script type="importmap">
       {
         "imports": {
-          "three": "https://cdn.jsdelivr.net/npm/three@0.187.0/build/three.webgpu.js",
-          "three/webgpu": "https://cdn.jsdelivr.net/npm/three@0.187.0/build/three.webgpu.js",
-          "three/tsl": "https://cdn.jsdelivr.net/npm/three@0.187.0/build/three.tsl.js",
-          "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.187.0/examples/jsm/",
+          "three": "https://cdn.jsdelivr.net/npm/three@0.188.0/build/three.webgpu.js",
+          "three/webgpu": "https://cdn.jsdelivr.net/npm/three@0.188.0/build/three.webgpu.js",
+          "three/tsl": "https://cdn.jsdelivr.net/npm/three@0.188.0/build/three.tsl.js",
+          "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.188.0/examples/jsm/",
           "lil-gui": "https://cdn.jsdelivr.net/npm/lil-gui@0.21.0/dist/lil-gui.esm.js",
           "stats-gl": "https://cdn.jsdelivr.net/npm/stats-gl@4.2.3/+esm"
         }
@@ -47,6 +47,8 @@
       // Icosphere subdivisions: a finer mesh grows a finer pattern.
       const DETAILS = { '41k vertices': 63, '92k vertices': 95, '164k vertices': 127 }
       const STEPS_PER_SECOND = 2400
+      // On phones: a coarser mesh, whose larger pattern spreads as fast over the sphere in half the steps.
+      const LOW = { detail: DETAILS['41k vertices'], stepsPerSecond: 1200 }
       const RADIUS = 0.234 // m
 
       const params = {
@@ -63,11 +65,24 @@
       const lab = await Lab.create({
         title: 'Reaction diffusion',
       })
+      if (lab.tier === 'Low') params.detail = LOW.detail
+      const stepsPerSecond = lab.tier === 'Low' ? LOW.stepsPerSecond : STEPS_PER_SECOND
       lab.gui.controllers.find((controller) => controller.property === 'reset')?.name('Start over (R)')
       const paint = () => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)))
 
       // The sphere rests toward the bench's front, where the camera sees it mid-screen, its ridges' relief clear of the top.
       const center = new THREE.Vector3(0, RADIUS + 0.004, 0.18)
+
+      // As close as a wide window's camera, so the sphere is as large on a phone, or as near as it fits the width.
+      ;(() => {
+        const { camera, controls } = lab
+        const toCamera = camera.position.clone().sub(controls.target).normalize()
+        const halfWidth = Math.atan(Math.tan(THREE.MathUtils.degToRad(camera.fov / 2)) * camera.aspect)
+        const margin = 1.08
+        const fit = (margin * RADIUS) / Math.sin(halfWidth) + center.clone().sub(controls.target).dot(toCamera)
+        camera.position.copy(controls.target).addScaledVector(toCamera, Math.max(1.7, fit))
+        controls.update()
+      })()
 
       // Dark glaze in the grooves, polished gold on the ridges.
       const material = new THREE.MeshStandardNodeMaterial({ name: 'reaction diffusion' })
@@ -98,7 +113,9 @@
         if (!rd) return
         rd.feedRate = params.feedRate
         rd.killRate = params.killRate
-        rd.stepsPerSecond = STEPS_PER_SECOND * params.speed
+        rd.stepsPerSecond = stepsPerSecond * params.speed
+        // a late frame runs a 60 Hz one's steps, not more, which would make the next late too
+        if (lab.tier === 'Low') rd.maxStepsPerFrame = Math.max(2, 2 * Math.ceil((1.1 * rd.stepsPerSecond) / 120))
         rd.brushMode = params.brushMode
         rd.brushRadius = params.brushRadius / 1000
         rd.displacementAmplitude = params.relief / 1000

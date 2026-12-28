@@ -20,10 +20,10 @@
     <script type="importmap">
       {
         "imports": {
-          "three": "https://cdn.jsdelivr.net/npm/three@0.187.0/build/three.webgpu.js",
-          "three/webgpu": "https://cdn.jsdelivr.net/npm/three@0.187.0/build/three.webgpu.js",
-          "three/tsl": "https://cdn.jsdelivr.net/npm/three@0.187.0/build/three.tsl.js",
-          "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.187.0/examples/jsm/",
+          "three": "https://cdn.jsdelivr.net/npm/three@0.188.0/build/three.webgpu.js",
+          "three/webgpu": "https://cdn.jsdelivr.net/npm/three@0.188.0/build/three.webgpu.js",
+          "three/tsl": "https://cdn.jsdelivr.net/npm/three@0.188.0/build/three.tsl.js",
+          "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.188.0/examples/jsm/",
           "lil-gui": "https://cdn.jsdelivr.net/npm/lil-gui@0.21.0/dist/lil-gui.esm.js",
           "stats-gl": "https://cdn.jsdelivr.net/npm/stats-gl@4.2.3/+esm"
         }
@@ -73,6 +73,7 @@
       import { ControlPanel } from '../../utils/ControlPanel.js'
       import { syncUnjitteredProjection, taau } from '../taau/TAAUNode.js'
       import { xeGTAO } from './XeGTAONode.js'
+      import { StatsGPUTimer } from '../../utils/StatsGPUTimer.js'
 
       // ---- A soft lilac studio: matte clay under a gentle key light, so the occlusion reads ----
 
@@ -107,6 +108,7 @@
       stats.averageFps.logs.push(60)
       document.body.appendChild(stats.dom)
       stats.init(renderer)
+      const gpuTimer = new StatsGPUTimer(renderer)
 
       const scene = new THREE.Scene()
       scene.background = HAZE
@@ -312,7 +314,7 @@
 
       const prePass = pass(scene, camera, { samples: 0 })
       prePass.transparent = false
-      prePass.contextNode = context({ getAO: null })
+      prePass.contextNode = context({ ao: null })
       prePass.setMRT(mrt({ output: packNormalToRGB(normalViewGeometry) }))
       prePass.getTexture('output').type = THREE.UnsignedByteType
       const prePassNormal = sample((uv) => unpackRGBToNormal(prePass.getTextureNode().sample(uv)))
@@ -353,8 +355,11 @@
       pipeline.outputColorTransform = false
       let resolving = false
       function setOutput() {
-        scenePass.contextNode = params.ao ? aoContext : null
-        scenePass.needsUpdate = true
+        if (scenePass.contextNode !== (params.ao ? aoContext : null)) {
+          scenePass.contextNode = params.ao ? aoContext : null
+          // every material rebuilds: the effects' own keep rendering the passes they were built with
+          renderer.contextNode.needsUpdate = true
+        }
         // The occlusion view shows the AO as computed, unjittered; TAAU's history goes stale meanwhile.
         const resolve = params.view === 'beauty'
         if (resolve && !resolving) taauNode.resetHistory()
@@ -412,8 +417,7 @@
         syncUnjitteredProjection(camera) // kept live while the occlusion view leaves TAAU out
         pipeline.render()
         stats.update()
-        renderer.resolveTimestampsAsync('compute')
-        renderer.resolveTimestampsAsync('render')
+        gpuTimer.update()
       })
       loading.done()
     </script>

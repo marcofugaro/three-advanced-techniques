@@ -19,22 +19,22 @@
  *
  *   material.contextNode = probes.irradianceContext // standard and physical materials with an environment
  *   // probes.perVertex = true before reading it evaluates per vertex: a varying, for dense meshes without normal maps
- *   // or, in a lighting model: probes.getIrradianceAt(positionWorld, normalWorld), irradiance as iblIrradiance holds it
+ *   // or, in a lighting model: probes.getIrradianceAt(positionWorld, normalWorld), irradiance as the environment gives it
  *
  *   const helper = new IrradianceProbeColumnHelper(probes) // a sphere per probe, lit by its SH
  *   scene.add(helper)
  *
- *   const lightProbes = await probes.readLightProbes(renderer) // a LightProbe per probe, by readback
+ *   const lightProbes = await probes.readLightProbes(renderer) // { sh, position, name } per probe, by readback
  *
  *   probes.intensity = 0.8 // set with a number; reading it returns its uniform, as `windowing`
  *
- * - Coefficients are three's (SphericalHarmonics3, LightProbeGenerator): ∫ L(ω) Y(ω) dω over the exact solid angle of
+ * - Coefficients are three's (SphericalHarmonics3): ∫ L(ω) Y(ω) dω over the exact solid angle of
  *   each texel. The irradiance is getShIrradianceAt's, at least 0; `windowing` blends in a Hann window against ringing.
  * - The column's world matrix places the probes: probe i at local (0, heights[i], 0). A fragment's height is its
  *   position projected on the axis; below the lowest probe and above the highest it takes theirs.
- * - irradianceContext adds (SH − iblIrradiance) to the irradiance through three's GI hook, so the indirect diffuse is
- *   the SH's, × envIntensity, × AO, while iblIrradiance still feeds the specular's multiple scattering. Only materials
- *   lit by an environment (envNode, envMap or scene.environment) change.
+ * - irradianceContext adds (SH − the environment's irradiance) to the irradiance through three's indirect diffuse
+ *   context, so the indirect diffuse is the SH's, × envIntensity, × AO. Only opaque materials lit by an environment
+ *   (envNode, envMap or scene.environment) change: three reads that context in opaque materials only.
  * - The probes are captured in world space: scene.environmentRotation doesn't turn them.
  * - Coefficients live in a storage buffer the compute writes and fragments read: no readback, no latency. Zero until
  *   the first update(). Needs the WebGPU backend.
@@ -44,8 +44,8 @@ import {
   CubeCamera,
   CubeRenderTarget,
   CubeTextureNode,
+  EnvironmentNode,
   HalfFloatType,
-  LightProbe,
   LinearSRGBColorSpace,
   Mesh,
   MeshBasicNodeMaterial,
@@ -64,6 +64,7 @@ import {
   float,
   instanceIndex,
   instancedArray,
+  isolate,
   materialEnvIntensity,
   max,
   mix,
@@ -420,7 +421,7 @@ export class IrradianceProbeColumn extends Object3D {
 
   /**
    * The irradiance at a point and a unit world normal, blended between the probes around the point's height: what
-   * three's iblIrradiance holds (π × the PMREM's roughness-1 radiance), before envIntensity. At least 0.
+   * three's environment adds to the irradiance (π × the PMREM's roughness-1 radiance), before envIntensity. At least 0.
    *
    * @param {Node<vec3>} [position=positionWorld]
    * @param {Node<vec3>} [normal=normalWorld]
@@ -453,8 +454,8 @@ export class IrradianceProbeColumn extends Object3D {
   }
 
   /**
-   * A ContextNode under which standard and physical materials lit by an environment take their indirect diffuse from
-   * the probes: × envIntensity and AO, as the PMREM's. Assign it to a material's, a scene pass's or the renderer's
+   * A ContextNode under which opaque standard and physical materials lit by an environment take their indirect diffuse
+   * from the probes: × envIntensity and AO, as the PMREM's. Assign it to a material's, a scene pass's or the renderer's
    * contextNode. The same node on every call with the same `perVertex`.
    *
    * @returns {ContextNode}
@@ -468,34 +469,32 @@ export class IrradianceProbeColumn extends Object3D {
         ? vertexStage(Fn(() => this.getIrradianceAt(positionWorld, normalWorld))())
         : this.getIrradianceAt(positionWorld, normalWorld)
       const probes = irradiance.mul(materialEnvIntensity)
-      const pmrem = builder.context.iblIrradiance
-      return pmrem === undefined ? probes : probes.sub(pmrem)
-    })()
+      const environment = environmentIrradiance(builder)
+      return environment === null ? probes : probes.sub(environment)
+    })
     const node = context({
-      getGI: (inputNode, builder) => {
-        if (!litByEnvironment(builder)) return inputNode
-        return inputNode === null || inputNode === undefined ? replacement : replacement.add(inputNode)
-      },
+      // Added to the irradiance itself, which three then occludes, rather than returned: three adds that as is
+      indirectDiffuse: Fn((builder) => {
+        if (litByEnvironment(builder)) builder.context.irradiance.addAssign(replacement())
+        return vec4(0)
+      })(),
     })
     this.#contexts.set(perVertex, node)
     return node
   }
 
   /**
-   * The coefficients, read back: a LightProbe per probe at its position, `sh` in three's convention.
+   * The coefficients, read back: `sh`, in three's convention, and the world `position` per probe.
    *
    * @param {WebGPURenderer} renderer
-   * @returns {Promise<LightProbe[]>}
+   * @returns {Promise<Array<{ sh: SphericalHarmonics3, position: Vector3, name: string }>>}
    */
   async readLightProbes(renderer) {
     const data = new Float32Array(await renderer.getArrayBufferAsync(this.#coefficients.value))
     return Array.from({ length: this.#count }, (_, i) => {
       const sh = new SphericalHarmonics3()
       for (let j = 0; j < 9; j++) sh.coefficients[j].fromArray(data, (i * 9 + j) * 4)
-      const probe = new LightProbe(sh)
-      probe.name = `irradiance probe ${i}`
-      this.getProbePosition(i, probe.position)
-      return probe
+      return { sh, position: this.getProbePosition(i, new Vector3()), name: `irradiance probe ${i}` }
     })
   }
 
@@ -767,6 +766,18 @@ function litByEnvironment(builder) {
   const { material, renderer } = builder
   if (renderer.backend.isWebGPUBackend !== true || material.isMeshStandardNodeMaterial !== true) return false
   return Boolean(material.envNode || material.envMap || builder.environmentNode)
+}
+
+// The irradiance the material's environment gives along the world normal, as three's EnvironmentNode adds it; null
+// without one. Called while the material's lighting builds.
+function environmentIrradiance(builder) {
+  const lighting = builder.context.materialLightings?.find((node) => node instanceof EnvironmentNode)
+  if (lighting === undefined) return null
+  // the PMREM node three samples for a texture, cached by the EnvironmentNode that built before this
+  const envNode = lighting._pmremNode ?? lighting.envNode
+  return isolate(envNode.context({ getUV: () => normalWorld, getTextureLevel: () => float(1) }))
+    .mul(Math.PI)
+    .mul(materialEnvIntensity)
 }
 
 function freeAttribute(renderer, attribute) {

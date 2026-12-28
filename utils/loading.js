@@ -12,7 +12,8 @@
 //   loading.done() // fades out two frames later, once the first frame has drawn
 //
 // It reads "Loading…" until a stage is set or a download tracked. While downloads run, the stage reads "Loading models…"
-// unless set; once they're done, "Compiling shaders…". A failed download shows its error in place of the bar. generate-screenshots.js waits for its `done` class.
+// unless set; once they're done, "Compiling shaders…". A stage set after done() shows the screen again, until the next
+// done(). A failed download shows its error in place of the bar. generate-screenshots.js waits for its `done` class.
 
 {
   const style = document.createElement('style')
@@ -32,10 +33,10 @@
       color: var(--color);
       font: 12px/1.4 system-ui, sans-serif;
       letter-spacing: 0.08em;
-      transition: opacity 0.2s ease;
     }
     loading-screen.done {
       opacity: 0;
+      transition: opacity 0.2s ease; /* fades out, and comes back at once */
       pointer-events: none;
     }
     loading-screen .track {
@@ -65,6 +66,7 @@
     class extends HTMLElement {
       #files = []
       #stage = null
+      #over = false
 
       connectedCallback() {
         if (this.childElementCount > 0) return
@@ -96,15 +98,18 @@
         )
       }
 
-      // Shows `text` as the stage; resolves after it has painted.
+      // Shows `text` as the stage, and the screen again if it was done; resolves after it has painted.
       stage(text) {
+        this.#over = false
+        this.classList.remove('done')
         this.#stage = text
         this.#show()
         return new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)))
       }
 
       done() {
-        requestAnimationFrame(() => requestAnimationFrame(() => this.classList.add('done')))
+        this.#over = true
+        requestAnimationFrame(() => requestAnimationFrame(() => this.classList.toggle('done', this.#over)))
       }
 
       fail(error) {

@@ -21,6 +21,8 @@ import Stats from 'stats-gl'
 import { xeGTAO } from '../../rendering/ambient-occlusion/XeGTAONode.js'
 import { taau } from '../../rendering/taau/TAAUNode.js'
 import { ControlPanel } from '../ControlPanel.js'
+import { demoTier } from '../demoTier.js'
+import { StatsGPUTimer } from '../StatsGPUTimer.js'
 
 /**
  * Lab — the stage the simulation examples share: a steel lab bench in a bright, plain room under a soft overhead light,
@@ -108,6 +110,9 @@ export class Lab {
   /** The View and Resolution folders' settings, applied as they change. */
   view = { ...VIEW }
 
+  /** The device's: 'Low' on phones and weak GPUs, 'High' elsewhere, for the example's settings (utils/demoTier.js). */
+  tier
+
   /** @type {THREE.WebGPURenderer} */
   renderer
   /** @type {THREE.Scene} */
@@ -129,6 +134,8 @@ export class Lab {
   pipeline
   /** The ambient occlusion (XeGTAONode): it darkens the environment's light in creases. */
   occlusion
+  /** The anti-aliasing (TAAUNode): it upscales the scene to the output's pixels. */
+  antiAliasing
   timer = new THREE.Timer()
 
   #frame = []
@@ -140,6 +147,7 @@ export class Lab {
   #scenePass = null
   #prePass = null
   #aoContext = null
+  #gpuTimer = null
   #raycaster = new THREE.Raycaster()
   #pointer = new THREE.Vector2()
 
@@ -198,7 +206,7 @@ export class Lab {
     return this
   }
 
-  /** Runs `handler(delta)` every frame, before the render; delta in s. */
+  /** Runs `handler(delta, time)` every frame, before the render: delta in s, time the frame's timestamp in ms. */
   onFrame(handler) {
     this.#frame.push(handler)
     return this
@@ -298,6 +306,7 @@ export class Lab {
       console.warn('[lab] WebGPU runs in compatibility mode here: the simulations need core WebGPU.')
     }
     this.renderer = renderer
+    this.tier = await demoTier(renderer)
 
     const canTime = renderer.hasFeature('timestamp-query')
     this.stats = new Stats({ trackGPU: canTime, trackCPT: canTime, samplesLog: 3600 })
@@ -305,6 +314,7 @@ export class Lab {
     this.stats.averageFps.logs.push(60)
     document.body.appendChild(this.stats.dom)
     this.stats.init(renderer)
+    this.#gpuTimer = new StatsGPUTimer(renderer)
 
     Lab.stage('Building the lab')
     const scene = (this.scene = new THREE.Scene())
@@ -323,13 +333,13 @@ export class Lab {
     light.target.position.set(0, FLOOR, 0).multiplyScalar(scale)
     light.position.set(...LIGHT_DIRECTION).multiplyScalar(scale).add(light.target.position)
     light.castShadow = this.view.shadows
-    light.shadow.mapSize.setScalar(2048)
+    light.shadow.mapSize.setScalar(this.tier === 'Low' ? 1024 : 2048)
     const rim = (this.rim = new THREE.DirectionalLight(COLORS.rim))
     rim.target = light.target
     rim.position.set(...RIM_DIRECTION).multiplyScalar(scale).add(light.target.position)
     rim.castShadow = this.view.rimShadows
     // its shadows only hold back the rim's light: a coarser map does
-    rim.shadow.mapSize.setScalar(1024)
+    rim.shadow.mapSize.setScalar(this.tier === 'Low' ? 512 : 1024)
     for (const { shadow } of [light, rim]) {
       shadow.radius = 3
       shadow.bias = -0.0005
@@ -434,12 +444,12 @@ export class Lab {
   }
 
   // TAAU over the scene pass, whose environment light XeGTAO occludes from an opaque prepass's depth and geometric
-  // normal.
+  // normal. The scene pass draws over that depth, so the surfaces it hides fail the depth test before they shade.
   #createPipeline() {
     const prePass = (this.#prePass = pass(this.scene, this.camera, { samples: 0 }))
     prePass.name = 'lab prepass'
     prePass.transparent = false
-    prePass.contextNode = context({ getAO: null })
+    prePass.contextNode = context({ ao: null })
     prePass.setMRT(mrt({ output: packNormalToRGB(normalViewGeometry) }))
     prePass.getTexture('output').type = THREE.UnsignedByteType
     const normal = sample((uv) => unpackRGBToNormal(prePass.getTextureNode().sample(uv)))
@@ -449,20 +459,24 @@ export class Lab {
       stepsPerSlice: 3,
       radius: this.view.aoRadius,
       intensity: this.view.aoIntensity,
-      power: 2,
+      power: 4, // strong: three lightens the occlusion of pale surfaces for the light that bounces in their crevices
       thinOccluder: 0.25, // thin strands don't darken what lies behind them
     }))
-    const scenePass = (this.#scenePass = pass(this.scene, this.camera, { samples: 0 }))
+    const sharedDepth = prePass.getTexture('depth')
+    const scenePass = (this.#scenePass = pass(this.scene, this.camera, { samples: 0, depthTexture: sharedDepth }))
     scenePass.name = 'lab scene'
-    scenePass.setMRT(mrt({ output, velocity }))
+    // a see-through surface whose velocity has an alpha of 0 keeps the motion of what shows through it
+    scenePass.setMRT(
+      mrt({ output, velocity }).setBlendMode('velocity', new THREE.BlendMode(THREE.MaterialBlending)),
+    )
     const motion = scenePass.getTexture('velocity')
     motion.type = THREE.HalfFloatType
-    motion.format = THREE.RGFormat
     const depth = scenePass.getTextureNode('depth')
     const resolved = taau(scenePass.getTextureNode('output'), depth, scenePass.getTextureNode('velocity'), this.camera, {
       currentFrameWeight: 0.025,
       maxVelocityLength: 32, // output px a frame: faster pixels take the current frame
     })
+    this.antiAliasing = resolved
     this.#aoContext = builtinAOContext(occlusion.getMaterialAONode())
     this.pipeline = new THREE.RenderPipeline(this.renderer)
     this.pipeline.outputColorTransform = false
@@ -473,7 +487,15 @@ export class Lab {
 
   #setAO(on) {
     this.#scenePass.contextNode = on ? this.#aoContext : null
-    this.#scenePass.needsUpdate = true
+    // the occlusion renders the prepass: without it, the scene pass clears the depth and draws on its own
+    this.#scenePass.autoClearDepth = !on
+    // three sizes the shared depth with the pass that owns it: the one that draws first
+    this.#prePass.getTexture('depth').renderTarget = (on ? this.#prePass : this.#scenePass).renderTarget
+    // each pass keeps the depth it was built with: rebuilt, they take the one the owner has sized
+    this.#prePass.renderTarget.dispose()
+    this.#scenePass.renderTarget.dispose()
+    // every material rebuilds: the effects' own keep rendering the passes they were built with
+    this.renderer.contextNode.needsUpdate = true
   }
 
   // An unlit rim costs nothing: it leaves the scene's lights, its shadow map with it.
@@ -706,13 +728,12 @@ export class Lab {
     this.timer.update(time)
     const delta = this.timer.getDelta()
     this.controls.update(delta)
-    for (const handler of this.#frame) handler(delta)
+    for (const handler of this.#frame) handler(delta, time)
     this.#fitShadow(this.light)
     this.#fitShadow(this.rim)
     this.pipeline.render()
     this.stats.update()
-    this.renderer.resolveTimestampsAsync('render')
-    this.renderer.resolveTimestampsAsync('compute')
+    this.#gpuTimer.update()
   }
 }
 

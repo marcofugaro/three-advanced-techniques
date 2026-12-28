@@ -8,10 +8,10 @@
     <script type="importmap">
       {
         "imports": {
-          "three": "https://cdn.jsdelivr.net/npm/three@0.187.0/build/three.webgpu.js",
-          "three/webgpu": "https://cdn.jsdelivr.net/npm/three@0.187.0/build/three.webgpu.js",
-          "three/tsl": "https://cdn.jsdelivr.net/npm/three@0.187.0/build/three.tsl.js",
-          "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.187.0/examples/jsm/",
+          "three": "https://cdn.jsdelivr.net/npm/three@0.188.0/build/three.webgpu.js",
+          "three/webgpu": "https://cdn.jsdelivr.net/npm/three@0.188.0/build/three.webgpu.js",
+          "three/tsl": "https://cdn.jsdelivr.net/npm/three@0.188.0/build/three.tsl.js",
+          "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.188.0/examples/jsm/",
           "lil-gui": "https://cdn.jsdelivr.net/npm/lil-gui@0.21.0/dist/lil-gui.esm.js",
           "stats-gl": "https://cdn.jsdelivr.net/npm/stats-gl@4.2.3/+esm"
         }
@@ -52,6 +52,8 @@
         capsules: false,
       }
       const LIVE = ['bendingCompliance', 'bendingDamping', 'bendingPlasticity', 'contactFriction', 'numSubsteps', 'timeScale']
+      // On phones: fewer noodles, and substeps.
+      const LOW = { count: 14, numSubsteps: 4 }
       // Upright on a lattice filling a disc of `radius`, their tops `height` to `height + jitter` above the bench, each
       // leaning up to `tilt` (rad): they rain down in parallel and land on their ends.
       const DROP = { radius: 1, height: 7, jitter: 4, tilt: THREE.MathUtils.degToRad(2) }
@@ -62,6 +64,7 @@
         title: 'Noodles',
         scale: LAB_SCALE,
       })
+      if (lab.tier === 'Low') Object.assign(params, LOW)
 
       const material = new THREE.MeshStandardNodeMaterial({ name: 'noodles', roughness: 0.45 })
       // instanceIndex is the noodle: each its own shade, from the colour to a deeper one, as durum's #f4d995 to #e0b562.
@@ -82,6 +85,8 @@
         sim.colliderFriction = sim.groundFriction = params.surfaceFriction
         // Under strictCollisions' bound on the speed, 67.5 · radius · substeps.
         sim.maxSpeed = 0.9 * 67.5 * sim.maxRadius * sim.numSubsteps
+        // a late frame runs a 60 Hz one's substeps, not more, which would make the next late too
+        if (lab.tier === 'Low') sim.maxDeltaTime = 1 / 55
       }
 
       function syncHelper() {

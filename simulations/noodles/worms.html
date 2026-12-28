@@ -8,10 +8,10 @@
     <script type="importmap">
       {
         "imports": {
-          "three": "https://cdn.jsdelivr.net/npm/three@0.187.0/build/three.webgpu.js",
-          "three/webgpu": "https://cdn.jsdelivr.net/npm/three@0.187.0/build/three.webgpu.js",
-          "three/tsl": "https://cdn.jsdelivr.net/npm/three@0.187.0/build/three.tsl.js",
-          "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.187.0/examples/jsm/",
+          "three": "https://cdn.jsdelivr.net/npm/three@0.188.0/build/three.webgpu.js",
+          "three/webgpu": "https://cdn.jsdelivr.net/npm/three@0.188.0/build/three.webgpu.js",
+          "three/tsl": "https://cdn.jsdelivr.net/npm/three@0.188.0/build/three.tsl.js",
+          "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.188.0/examples/jsm/",
           "lil-gui": "https://cdn.jsdelivr.net/npm/lil-gui@0.21.0/dist/lil-gui.esm.js",
           "stats-gl": "https://cdn.jsdelivr.net/npm/stats-gl@4.2.3/+esm"
         }
@@ -126,6 +126,14 @@
         restickDelay: 0.05,
         toolCooldown: 1.5,
       }
+      const PARTICLES = 18 // per worm
+      // On phones: fewer worms, particles, substeps and bending sweeps. A late frame runs a 60 Hz one's substeps, not
+      // more, which would make the next late too.
+      const LOW = {
+        params: { count: 70 },
+        particles: 13,
+        tuning: { numSubsteps: 3, bendingIterations: 3, maxDeltaTime: 1 / 55 },
+      }
       // The blob: its radius for 0.21 m³ of worm (the default worms), by the cube root of their volume for others.
       const BLOB = { radius: 0.45, volume: 0.21 }
       // The bench, × 1.6 m: its tray holds the blob and room to crawl round it.
@@ -135,6 +143,10 @@
         title: 'Worms',
         scale: LAB_SCALE,
       })
+      if (lab.tier === 'Low') {
+        Object.assign(params, LOW.params)
+        Object.assign(TUNING, LOW.tuning)
+      }
       // Crowded crawlers back away from each other; on an open bench they back off its edge, and can't climb back.
       lab.addTray()
 
@@ -228,6 +240,7 @@
         const next = new WormSimulation(curves, material, {
           field: createBlob(curves, radius),
           radius,
+          particlesPerNoodle: lab.tier === 'Low' ? LOW.particles : PARTICLES,
           colliders: lab.colliders,
           states: new Uint8Array(curves.length).fill(WormState.LOOSE),
           // each lies still a moment after landing, so they don't all set off at once
@@ -236,7 +249,7 @@
           tailTaper: 0.28,
           tailTip: 0.28,
           radialSegments: 10,
-          lengthSegments: 2,
+          lengthSegments: lab.tier === 'Low' ? 3 : 2,
           capSegments: 3,
         })
         next.name = 'worms'

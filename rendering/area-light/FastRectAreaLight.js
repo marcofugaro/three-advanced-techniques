@@ -204,12 +204,10 @@ function sharedState(builder, lightingModel) {
 // point, spot and directional lights by. The diffuse keeps what the specular lobe doesn't reflect, single and multiple
 // scattering, as three's environment light does: it holds in a white furnace and doesn't depend on the light.
 function energyTerms(lightingModel) {
-  const single = vec3(0).toVar()
-  const multi = vec3(0).toVar()
-  lightingModel.computeMultiscattering(single, multi, specularF90, specularColor, lightingModel.iridescenceF0Dielectric)
+  const total = lightingModel.computeMultiscattering(specularF90, specularColor, lightingModel.iridescenceF0Dielectric)
   return {
     specular: lightingModel.multiScatteringCompensation,
-    diffuse: single.add(multi).oneMinus().toVar(),
+    diffuse: total.oneMinus().toVar(),
   }
 }
 

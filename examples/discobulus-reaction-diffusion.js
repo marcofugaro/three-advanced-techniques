@@ -16,7 +16,7 @@
 // escape the statue, traced once from its geometry and spread on the GPU as the marble's diffusion softens a shadow's
 // edge (SelfShadowVisibilityMasks.js), live as the statue turns or a light moves: while one does, and through a
 // drag held still, a cheaper estimate (fewer points, each mask's nearest cell, spread by a gather over pairs of
-// vertices: about 0.36 ms of GPU a frame on a Mac mini, against 3.7 ms), and the full one again once still, a slice a
+// vertices: about 0.36 ms of GPU a frame on an M5 Pro, against 3.7 ms), and the full one again once still, a slice a
 // frame, bit for bit the one a still visit shows. Self Shadow > Method 'Precomputed Radiance Transfer' writes the same
 // visibility from order-4 spherical harmonics instead (SelfShadowRadianceTransfer.js): softer, one compute, nothing to
 // spread. The ambient occlusion by the nearby relief, traced per vertex, darkens the environment. The light the marble bounces onto itself
@@ -64,7 +64,7 @@
 // gives off is the marble's, right in energy, white in tint.
 // The simulation steps and redraws only the blocks of 64 vertices still changing by more than rdSleepThreshold a step:
 // most of them about 60 s into the growth, none once the maze has settled, a few minutes after the load. Measured on
-// a Mac mini at 2880 × 1324, 30 s into the growth, GPU time of a frame: 4.2 ms; its passes alone, the scene (the
+// an M5 Pro at 2880 × 1324, 30 s into the growth, GPU time of a frame: 4.2 ms; its passes alone, the scene (the
 // statue and the sweep) 1.6 ms, TAAU 1.1 ms, the reaction diffusion's computes (16 steps) 0.85 ms and the key shadow's
 // 0.22 ms. A step with every block awake took 42 µs; on a 4 mm refinement (702,970 vertices, valences 3 to 15), twice
 // the remesh's. A step's cost grows with the vertices, about the inverse square of the edge length, and the steps a
@@ -75,7 +75,7 @@
 // output quad: the tone mapping (three's Neutral, at exposure 1) and sRGB. The gold's and the veins' antialiasing
 // filters span an output pixel at any renderPixelRatio, so the gold's contour and highlights and the veins keep their
 // width when TAAU upscales. The GUI's Resolution folder picks both pixel ratios, by default as worm-monster's desktop
-// tier: the scene at 1 px per CSS pixel, which TAAU upscales to the output's 2. On a Mac mini at 2880 × 1324, a
+// tier: the scene at 1 px per CSS pixel, which TAAU upscales to the output's 2. On an M5 Pro at 2880 × 1324, a
 // renderPixelRatio of 1 takes a third off the GPU frame at 2, 1.25 28%, 1.5 20% and 1.75 12%.
 //
 // Three round buttons, on the statue's left, its right and by the hand on the knee, orbit the camera round to a
@@ -99,7 +99,7 @@
 // view as a ZOOM_VIEWS entry
 // URL parameters set params before anything is built: ?debug=true&rdStepsPerSecond=400, and a bare flag sets true:
 // ?breakdown. The loading screen covers the load until every bake but the motion tier's spread has landed, a few
-// seconds with the bake files and about 16 s on a Mac mini without them, and the growth starts as it fades.
+// seconds with the bake files and about 16 s on an M5 Pro without them, and the growth starts as it fades.
 
 import * as THREE from 'three/webgpu'
 import {
@@ -172,6 +172,7 @@ import { PrecomputedAmbientOcclusion } from '../rendering/precomputed-lighting/P
 import { RectAreaLightShadow, RectAreaLightShadowHelper } from '../rendering/area-light/RectAreaLightShadow.js'
 import { syncUnjitteredProjection, taau } from '../rendering/taau/TAAUNode.js'
 import { compileQuad } from '../utils/compileQuad.js'
+import { demoTier } from '../utils/demoTier.js'
 import { PrecomputedRadiosity, TRANSFER_VERSION } from '../rendering/precomputed-lighting/PrecomputedRadiosity.js'
 import { ReactionDiffusionSimulation2D } from '../simulations/reaction-diffusion/ReactionDiffusionSimulation2D.js'
 import {
@@ -186,6 +187,7 @@ import { CLUSTERED_KERNEL_FORMAT } from '../rendering/precomputed-lighting/utils
 import { HEADER_WORDS as MASK_HEADER_WORDS } from '../rendering/precomputed-lighting/SelfShadowVisibilityMasks.worker.js'
 import { IrradianceProbeColumn, IrradianceProbeColumnHelper } from '../rendering/environment-lighting/IrradianceProbeColumn.js'
 import { SlicedPMREMGenerator } from '../rendering/environment-lighting/SlicedPMREMGenerator.js'
+import { StatsGPUTimer } from '../utils/StatsGPUTimer.js'
 
 // ─── Params ──────────────────────────────────────────────────────────────────
 
@@ -526,7 +528,7 @@ const params = {
   // the four cells the rest reads bilinearly
   selfShadowMaskMotionReads: 'nearest',
   // 'Clustered' gathers each vertex's spread from the means of clusters of vertices, its kernel built in CPU workers
-  // once per softness (4–5 s on a Mac mini at 2 vertices a cluster); 'As At Rest' spreads as the rest does, as
+  // once per softness (4–5 s on an M5 Pro at 2 vertices a cluster); 'As At Rest' spreads as the rest does, as
   // 'Clustered' does until its kernel lands. One of MASK_MOTION_SPREADS
   selfShadowMaskMotionSpread: 'Clustered',
   // vertices a cluster, one of MASK_CLUSTER_SIZES (rebake): 2 keeps the cast shadows as dark as at rest, 3 and more
@@ -1037,13 +1039,22 @@ renderer.toneMappingExposure = params.exposure
 document.body.appendChild(renderer.domElement)
 await renderer.init()
 
-// The masks, the interreflection and the reaction diffusion run compute passes. stats-gl turns three's timestamp
-// queries on, which sync() keeps to debug.
+// On phones and weak GPUs (utils/demoTier.js): half the simulation's steps, so the gold grows half as fast, the statue
+// drawn in fewer triangles (coarserTriangles) and the key's shadow traced through one map in place of three
+const LOW = { rdStepsPerSecond: 480, rdMaxStepsPerFrame: 10 }
+const tier = await demoTier(renderer)
+if (tier === 'Low') {
+  for (const key of Object.keys(LOW)) if (!search.has(key)) params[key] = LOW[key]
+}
+
+// The masks, the interreflection and the reaction diffusion run compute passes. sync() keeps their
+// timing to debug.
 const stats = new Stats({ trackGPU: true, trackCPT: params.statsComputeTiming })
 // Hidden from the start outside debug: the load runs for seconds before the first sync()
 stats.dom.style.display = params.debug ? '' : 'none'
 document.body.appendChild(stats.dom)
 stats.init(renderer)
+const gpuTimer = new StatsGPUTimer(renderer)
 const canTimestamp = renderer.hasFeature('timestamp-query')
 
 const scene = new THREE.Scene()
@@ -1309,11 +1320,9 @@ function marbleShared(builder, model, clipMode, tabulatedAmount) {
 // environment's diffuse takes, energy conserving as three's is. Called after super.indirect(): past the ambient
 // occlusion, which measures what the environment leaves open, when the bounce comes from what it occludes.
 function addBounce(model, builder, irradiance) {
-  const single = vec3(0).toVar()
-  const multi = vec3(0).toVar()
-  model.computeMultiscattering(single, multi, specularF90, specularColor, model.iridescenceF0Dielectric)
+  const total = model.computeMultiscattering(specularF90, specularColor, model.iridescenceF0Dielectric)
   builder.context.reflectedLight.indirectDiffuse.addAssign(
-    irradiance.mul(BRDF_Lambert({ diffuseColor: diffuseContribution })).mul(single.add(multi).oneMinus()),
+    irradiance.mul(BRDF_Lambert({ diffuseColor: diffuseContribution })).mul(total.oneMinus()),
   )
 }
 
@@ -1388,28 +1397,23 @@ class MarbleLightingModel extends THREE.PhysicalLightingModel {
     const metal = this.#metal
     if (metal === null) super.indirect(builder)
     else {
-      // The environment as the metal sees it, by its metalness: the scene's exactly at 0
+      // The environment as the metal mirrors it, by its metalness: the scene's exactly at 0
       const context = builder.context
-      const { radiance, iblIrradiance } = context
+      const { radiance } = context
       const saturation = metal.environmentSaturation.oneMinus().mul(metalness)
       const amplitude = mix(float(1), metal.environmentAmplitude, metalness)
-      const seen = (light) => mix(light, vec3(luminance(light)), saturation).mul(amplitude)
-      context.radiance = seen(radiance)
-      context.iblIrradiance = seen(iblIrradiance)
+      context.radiance = mix(radiance, vec3(luminance(radiance)), saturation).mul(amplitude)
       super.indirect(builder)
       context.radiance = radiance
-      context.iblIrradiance = iblIrradiance
     }
     if (this.#bounce !== null) addBounce(this, builder, this.#bounce)
     // The bounce as a uniform environment of that irradiance, through the metal's directional albedo (three's metallic
     // multiscattering), where the ambient occlusion cut the PMREM's: exactly 0 where metalness is 0
     if (this.#bounceReflection && this.#bounce !== null) {
-      const single = vec3(0).toVar()
-      const multi = vec3(0).toVar()
-      this.computeMultiscattering(single, multi, specularF90, diffuseColor.rgb)
+      const total = this.computeMultiscattering(specularF90, diffuseColor.rgb)
       builder.context.reflectedLight.indirectSpecular.addAssign(
         this.#bounce
-          .mul(single.add(multi))
+          .mul(total)
           .mul(metalness)
           .mul(1 / Math.PI),
       )
@@ -1989,7 +1993,7 @@ class MarbleStatue {
       }
     }
     material.goldSurfaceVariant = filtered === null ? 'plain' : 'filtered'
-    // The environment's diffuse from the irradiance probes, through three's GI hook, × the AO as the PMREM's
+    // The environment's diffuse from the irradiance probes, in place of the PMREM's, × the AO as it
     const probes = environment.probes
     probes.perVertex = params.envProbePerVertex
     // A perspective camera's view direction from the view position's varying, which holds the same vector negated, so
@@ -2337,22 +2341,24 @@ class StudioSweep extends THREE.Mesh {
   }
 
   // A sweep's geometry: rows 25 cm apart on the far floor, 5 cm within 1.5 m of the cove, 12 cove segments, 10 cm up
-  // the wall to 2.5 m and 25 cm above; columns 5 cm apart within 3 m of the centre and 25 cm beyond
+  // the wall to 2.5 m and 25 cm above; columns 5 cm apart within 3 m of the centre and 25 cm beyond. On phones, twice
+  // as far apart
   static geometry(shape) {
     const { wallZ, coveRadius, wallHeight, halfWidth, floorDepth } = shape
     const quarter = (Math.PI * coveRadius) / 2
     const top = quarter + wallHeight - coveRadius
     const rows = [wallZ + coveRadius - floorDepth]
-    subdivide(rows, Math.min(-1.5, top), 0.25)
-    subdivide(rows, Math.min(0, top), 0.05)
+    const apart = tier === 'Low' ? 2 : 1
+    subdivide(rows, Math.min(-1.5, top), 0.25 * apart)
+    subdivide(rows, Math.min(0, top), 0.05 * apart)
     subdivide(rows, Math.min(quarter, top), quarter / 12)
-    subdivide(rows, Math.min(quarter + 2.5 - coveRadius, top), 0.1)
-    subdivide(rows, top, 0.25)
+    subdivide(rows, Math.min(quarter + 2.5 - coveRadius, top), 0.1 * apart)
+    subdivide(rows, top, 0.25 * apart)
     const inner = Math.min(3, halfWidth)
     const columns = [-halfWidth]
-    subdivide(columns, -inner, 0.25)
-    subdivide(columns, inner, 0.05)
-    subdivide(columns, halfWidth, 0.25)
+    subdivide(columns, -inner, 0.25 * apart)
+    subdivide(columns, inner, 0.05 * apart)
+    subdivide(columns, halfWidth, 0.25 * apart)
 
     const count = rows.length * columns.length
     const positions = new Float32Array(count * 3)
@@ -3941,6 +3947,82 @@ function regularStatueGeometry(gltf, source) {
   return geometry
 }
 
+// The cosine between the normals of two neighbours past which coarserTriangles() keeps both: 9°
+const COARSE_BEND = Math.cos(THREE.MathUtils.degToRad(9))
+
+// Fewer triangles over the same vertices: every vertex moves onto the nearest of a spread-out few, each a neighbour of
+// those it stands for, and the triangles left with three corners stay. Where the surface bends, as at the fingers, the
+// vertices all stay, so no outline shows corners. Merging neighbours opens no gap in a closed surface. Its triangles
+// are in the vertex cache's order.
+function coarserTriangles(geometry) {
+  const index = geometry.index.array
+  const position = geometry.attributes.position.array
+  const normal = geometry.attributes.normal.array
+  const alike = (a, b) =>
+    normal[3 * a] * normal[3 * b] +
+      normal[3 * a + 1] * normal[3 * b + 1] +
+      normal[3 * a + 2] * normal[3 * b + 2] >
+    COARSE_BEND
+  const count = geometry.attributes.position.count
+  // Each vertex's neighbours, from its triangles' other corners
+  const first = new Uint32Array(count + 1)
+  for (let i = 0; i < index.length; i++) first[index[i] + 1] += 2
+  for (let v = 0; v < count; v++) first[v + 1] += first[v]
+  const next = first.slice(0, count)
+  const neighbours = new Uint32Array(2 * index.length)
+  for (let i = 0; i < index.length; i += 3) {
+    for (let k = 0; k < 3; k++) {
+      const v = index[i + k]
+      neighbours[next[v]++] = index[i + ((k + 1) % 3)]
+      neighbours[next[v]++] = index[i + ((k + 2) % 3)]
+    }
+  }
+  const FREE = 0
+  const KEPT = 1
+  const MERGED = 2
+  const state = new Uint8Array(count)
+  for (let v = 0; v < count; v++) {
+    if (state[v] !== FREE) continue
+    state[v] = KEPT
+    for (let r = first[v]; r < first[v + 1]; r++) {
+      const n = neighbours[r]
+      if (state[n] === FREE && alike(v, n)) state[n] = MERGED
+    }
+  }
+  const onto = new Uint32Array(count)
+  for (let v = 0; v < count; v++) {
+    onto[v] = v
+    if (state[v] === KEPT) continue
+    let nearest = Infinity
+    for (let r = first[v]; r < first[v + 1]; r++) {
+      const n = neighbours[r]
+      if (state[n] !== KEPT || !alike(v, n)) continue
+      const x = position[3 * n] - position[3 * v]
+      const y = position[3 * n + 1] - position[3 * v + 1]
+      const z = position[3 * n + 2] - position[3 * v + 2]
+      const distance = x * x + y * y + z * z
+      if (distance < nearest) {
+        nearest = distance
+        onto[v] = n
+      }
+    }
+  }
+  const triangles = []
+  for (let i = 0; i < index.length; i += 3) {
+    const a = onto[index[i]]
+    const b = onto[index[i + 1]]
+    const c = onto[index[i + 2]]
+    if (a !== b && b !== c && c !== a) triangles.push(a, b, c)
+  }
+  const coarse = new Uint32Array(triangles)
+  // Reordering renumbers the vertices: back to their own numbers after
+  const [remap] = MeshoptEncoder.reorderMesh(coarse, true, false)
+  const own = new Uint32Array(count)
+  for (let v = 0; v < remap.length; v++) if (remap[v] !== 0xffffffff) own[remap[v]] = v
+  for (let i = 0; i < coarse.length; i++) coarse[i] = own[coarse[i]]
+  return new THREE.BufferAttribute(coarse, 1)
+}
+
 const STATUE_URL = './models/discobulus.glb'
 // The statue's isotropic remesh, made from that GLB
 const REGULAR_STATUE_URL = './models/discobulus-isotropic.glb'
@@ -3972,6 +4054,8 @@ const rd = new ReactionDiffusionSimulation2D(
   new THREE.MeshPhysicalNodeMaterial({ name: 'marble', metalness: 0 }),
 )
 rd.name = 'discobulus reaction diffusion'
+// Drawn coarser, simulated in full: the constructor has read the triangles
+if (tier === 'Low') rd.geometry.setIndex(coarserTriangles(rd.geometry))
 // The constructor leaves a seeded reset pending, noise blobs over the whole statue: empty instead
 rd.clear()
 statueMesh.add(rd)
@@ -4385,10 +4469,10 @@ const KEY_SHADOW_SETTINGS = {
 // The statue's soft shadow on the sweep from the key, in real time as the statue turns: the sweep reads its
 // screen-space mask. It shadows the key's twin, backdropLight, multiplying the mask into its colorNode, so the marble's
 // key stays unmasked. Its shadow camera is fitted to the statue, the only caster, every frame. Its map draws the
-// statue's caster, the GLB's 201k triangles in cache order for the remesh's 1.2M (MarbleStatue.caster): 0.03 ms on a
-// Mac mini at 1246 × 1556, against 0.17. Its prepass, on KEY_SHADOW_LAYER alone, draws the caster too, whose silhouette
+// statue's caster, the GLB's 201k triangles in cache order for the remesh's 1.2M (MarbleStatue.caster): 0.03 ms on an
+// M5 Pro at 1246 × 1556, against 0.17. Its prepass, on KEY_SHADOW_LAYER alone, draws the caster too, whose silhouette
 // keeps the shadow where the sweep shows between the legs, and the sweep without its twins, which take no shadow:
-// 0.04 ms on a Mac mini at 2880 × 1324, against 0.22 with the remesh and the twins. Drawing the sweep alone would leave
+// 0.04 ms on an M5 Pro at 2880 × 1324, against 0.22 with the remesh and the twins. Drawing the sweep alone would leave
 // the floor under the plinth, in full shadow, to bleed into its contact. The map and the prepass then lack the gold's
 // relief: at most 5 of 255 apart on the sweep, along the plinth's contact. The mask is a quarter of the drawing buffer
 // a side, blurred in 2 passes.
@@ -4408,6 +4492,7 @@ const keyShadow = new RectAreaLightShadow(backdropLight, {
   noiseType: params.keyShadowNoiseType,
   blueNoiseSize: params.keyShadowBlueNoiseSize,
   prepassLayers: keyShadowPrepassLayers,
+  ...(tier === 'Low' ? { shadowMapLayers: 1, casterThickness: 'rayBias' } : null),
 })
 scene.add(keyShadow.shadowLight, keyShadow.target)
 keyShadow.shadowCamera.layers.enable(KEY_SHADOW_LAYER)
@@ -5626,7 +5711,7 @@ function sync() {
   }
   // GPU timestamps while the stats show: every frame that writes them reads them back. Set on a change only.
   if (changed('timestamps', canTimestamp && params.debug)) {
-    renderer.backend.trackTimestamp = applied.timestamps
+    gpuTimer.enabled = applied.timestamps
   }
 
   for (const [prefix, light] of Object.entries(lightsByPrefix)) placeLight(light, prefix)
@@ -5803,8 +5888,8 @@ renderer.setAnimationLoop((timestamp) => {
   masks.refineSteps = refineSteps === 0 || !loaded ? Infinity : scheduler.granted('refine') ? refineSteps : 0
   masks.refineParts = Math.max(Math.round(params.selfShadowMaskRefineParts), 1)
   // Stats Compute Timing off leaves the computes untimed, and the environment's captures among them
-  const untimedCompute = renderer.backend.trackTimestamp && !params.statsComputeTiming
-  if (untimedCompute) renderer.backend.trackTimestamp = false
+  const untimedCompute = gpuTimer.enabled && !params.statsComputeTiming
+  if (untimedCompute) gpuTimer.enabled = false
   // Before the masks' first write, their compile, which the write waits for: no frame builds their pipelines
   if (masks.version === 0) masksPrewarm.update(renderer)
   if (masksShade()) masks.update(renderer)
@@ -5840,7 +5925,7 @@ renderer.setAnimationLoop((timestamp) => {
   const rdDelta = params.rdEnabled && !params.rdPaused && growth.live ? dt : 0
   rd.update(renderer, rdDelta)
   growth.advance(rdDelta, rd.info.steps)
-  if (untimedCompute) renderer.backend.trackTimestamp = true
+  if (untimedCompute) gpuTimer.enabled = true
   // At the load's first settle, the motion prewarm
   if (!motionPrewarm.done && settled(false)) motionPrewarm.start(params.motionPrewarmFrames)
   // Then settled again, the masks refined after it: the opening's orbit runs in frames as still as a click's
@@ -5873,8 +5958,5 @@ renderer.setAnimationLoop((timestamp) => {
   renderPipeline.render()
 
   stats.update()
-  if (renderer.backend.trackTimestamp) {
-    renderer.resolveTimestampsAsync('render')
-    if (!untimedCompute) renderer.resolveTimestampsAsync('compute')
-  }
+  if (gpuTimer.enabled) gpuTimer.update()
 })

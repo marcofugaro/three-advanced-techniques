@@ -20,10 +20,10 @@
     <script type="importmap">
       {
         "imports": {
-          "three": "https://cdn.jsdelivr.net/npm/three@0.187.0/build/three.webgpu.js",
-          "three/webgpu": "https://cdn.jsdelivr.net/npm/three@0.187.0/build/three.webgpu.js",
-          "three/tsl": "https://cdn.jsdelivr.net/npm/three@0.187.0/build/three.tsl.js",
-          "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.187.0/examples/jsm/",
+          "three": "https://cdn.jsdelivr.net/npm/three@0.188.0/build/three.webgpu.js",
+          "three/webgpu": "https://cdn.jsdelivr.net/npm/three@0.188.0/build/three.webgpu.js",
+          "three/tsl": "https://cdn.jsdelivr.net/npm/three@0.188.0/build/three.tsl.js",
+          "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.188.0/examples/jsm/",
           "lil-gui": "https://cdn.jsdelivr.net/npm/lil-gui@0.21.0/dist/lil-gui.esm.js",
           "stats-gl": "https://cdn.jsdelivr.net/npm/stats-gl@4.2.3/+esm"
         }
@@ -66,6 +66,7 @@
       import { FastRectAreaLight } from './FastRectAreaLight.js'
       import { RectAreaLightShadow } from './RectAreaLightShadow.js'
       import { RectAreaLightWrap } from './RectAreaLightWrap.js'
+      import { StatsGPUTimer } from '../../utils/StatsGPUTimer.js'
 
       // ---- A plaster bunny on a painted sweep in a sand-coloured studio, under one area light: a shadow sharp at its feet ----
       //
@@ -120,6 +121,7 @@
       stats.averageFps.logs.push(60)
       document.body.appendChild(stats.dom)
       stats.init(renderer)
+      const gpuTimer = new StatsGPUTimer(renderer)
 
       // The studio's sand colour, past the sweep and in the haze over its far reaches
       const BACKGROUND = new THREE.Color('#c3b6a6')
@@ -392,7 +394,7 @@
         shadow.render(renderer, scene, camera) // after every transform, before the beauty: the mask is in screen space
         pipeline.render()
         stats.update()
-        renderer.resolveTimestampsAsync('render')
+        gpuTimer.update()
       })
       loading.done()
     </script>

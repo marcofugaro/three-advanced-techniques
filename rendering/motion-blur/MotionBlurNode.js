@@ -177,9 +177,9 @@ function storageTexture(name, filter = NearestFilter) {
 }
 
 // A texture sample at `uvNode`, level 0, without a texture-matrix transform.
-const sample = (node, uvNode) => texture(node, uvNode, float(0)).setUpdateMatrix(false)
+const sample = (node, uvNode) => texture(node, uvNode, float(0))
 // A texel load at integer `pixel`, likewise.
-const load = (node, pixel) => textureLoad(node, pixel).setUpdateMatrix(false)
+const load = (node, pixel) => textureLoad(node, pixel)
 
 // Calls `callback(frame)` once per frame, before a shader that reaches it renders. It generates no code. Its readers
 // refresh in full every frame, so a resize's new bindings reach them.
@@ -214,7 +214,10 @@ class MotionBlurTextureNode extends TextureNode {
   constructor(updateNode, value) {
     super(value)
     this.updateNode = updateNode
-    this.setUpdateMatrix(false)
+  }
+
+  get updateMatrix() {
+    return false
   }
 
   setup(builder) {
@@ -833,12 +836,12 @@ class MotionBlurNode extends Node {
         const depthAt = (dx, dy) => load(this.#depthRead, min(base.add(ivec2(dx, dy)), last)).x
         const depths = multisampled
           ? vec4(depthAt(0, 1), depthAt(1, 1), depthAt(1, 0), depthAt(0, 0)).toVar()
-          : texture(depthTexture, corner).gather().setUpdateMatrix(false).toVar()
+          : texture(depthTexture, corner).gather().toVar()
         const velocityX = velocityTexture
-          ? texture(velocityTexture, corner).gather(int(0)).setUpdateMatrix(false).toVar()
+          ? texture(velocityTexture, corner).gather(int(0)).toVar()
           : null
         const velocityY = velocityTexture
-          ? texture(velocityTexture, corner).gather(int(1)).setUpdateMatrix(false).toVar()
+          ? texture(velocityTexture, corner).gather(int(1)).toVar()
           : null
         // the block's closest pixel by raw depth: (v, len) and depth
         const closest = vec3(0).toVar()

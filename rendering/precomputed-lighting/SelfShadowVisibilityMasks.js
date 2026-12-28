@@ -95,7 +95,7 @@ import {
 import { ConvexHull } from 'three/addons/math/ConvexHull.js'
 import { GPUMeshBVH } from './utils/GPUMeshBVH.js'
 import { DIFFUSION_EDGE_FLOOR, SurfaceDiffusion } from './utils/SurfaceDiffusion.js'
-import { executeWorker } from './utils/executeWorker.js'
+import { executeWorker } from '../../utils/executeWorker.js'
 import { BLOCKS, HEADER_WORDS, packMasks } from './SelfShadowVisibilityMasks.worker.js'
 import { DIRECTIONAL, ENVIRONMENT, FRAME_LENGTH, KIND_CODE, RECT, lightFrame, lightKind } from './utils/lights.js'
 import { SH_K } from './utils/sphericalHarmonics4.js'
@@ -1035,7 +1035,7 @@ export class SelfShadowVisibilityMasks {
         count: u.count,
         modes: u.modes,
         smoothed: u.smoothed,
-      }).toVar()
+      }).toStack()
     })()
       .compute(count, [WORKGROUP_SIZE])
       .setName('visibility masks · resolve')

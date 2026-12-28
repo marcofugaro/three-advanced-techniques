@@ -1,5 +1,5 @@
 /**
- * ReflectionBlur - an SSRNode composite's rough reflections, blurred and smeared across the receiver, as a scatter
+ * ReflectionBlur - a composite's rough reflections, blurred and smeared across the receiver, as a scatter
  *
  * A rough planar reflector blurs each reflected point by its own distance behind the mirror: depth of field of the
  * mirror image, focused on the reflector. The blur spreads each source by its own width rather than gathering each
@@ -21,23 +21,19 @@
  * - The composite adds the pixel's own sharp resolve for the share level 0 keeps, and one B-spline read of the sum.
  *   Where hits and misses alternate (rays grazing under an object), level 0's local mean replaces the pixel's own Δ.
  * Every weight is smooth and nothing is jittered, so the blur holds still as the view moves. The chain adds 1 + 5 + 2
- * small passes (blurLevels 6) and renders only in frames whose graph reads its composite; pixels that keep no sharp
- * share skip the inline resolve.
+ * small passes (blurLevels 6), which run in the trace's compute pass, and renders only in frames whose graph reads its
+ * composite; pixels that keep no sharp share skip the inline resolve.
  *
- *   const blur = new ReflectionBlur(context)               // SSRNode's, one per composite
+ *   const blur = new ReflectionBlur(context)               // ReflectionTraceNode's, one per composite
  *   const parts = blur.parts({ p, spec, d, e, reflective }) // in the composite, at G-buffer pixel p
  *   If(parts.active, () => out.rgb.assign(blur.delta(parts, () => Lenv)))   // Δ, blurred
- *   blur.render(frame)                                     // in its update node, after the SSRNode's own
+ *   blur.due(frame)                                        // in its update node: the passes to run after the trace
  */
 import {
   HalfFloatType,
   LinearFilter,
   LinearMipmapLinearFilter,
-  NodeMaterial,
-  QuadMesh,
-  RedFormat,
   RenderTarget,
-  RendererUtils,
   Vector2,
 } from 'three/webgpu'
 import {
@@ -58,20 +54,16 @@ import {
   mix,
   nodeObject,
   normalize,
-  outputStruct,
   pow,
-  property,
-  screenCoordinate,
   select,
   sqrt,
   uniform,
-  uv,
   vec2,
   vec3,
   vec4,
 } from 'three/tsl'
 import { RawTextureNode } from './ColorPyramidNode.js'
-import { compileQuad } from '../../../utils/compileQuad.js'
+import { TexturePass } from '../../../utils/TexturePass.js'
 import { coneTangent, octDecode, pixelAngle, texelCentre, uvFromView, viewFromUV } from './newtonRayTrace.js'
 
 export const BLUR_LEVELS_MIN = 2
@@ -159,8 +151,6 @@ const HOP_VARIANCE = (() => {
 const SCATTER_SIGMA = Math.sqrt(HOP_VARIANCE / 3 + 1 / 3 + 1 / 48)
 const SCATTER_SCALE = LOBE_SIGMA / (2 * SCATTER_SIGMA * Math.sqrt(1.265))
 
-const _quadMesh = new QuadMesh()
-
 const max3 = (v) => max(v.x, max(v.y, v.z))
 
 // smoothstep from a to b; a hard step at a when a ≥ b, where WGSL's smoothstep is indeterminate
@@ -224,33 +214,33 @@ export class ReflectionBlur {
   #raw
   #content0
   #moment0
+  #noise // level 0's noise: one of A's textures only while something writes it
   #noise0
   #sizeU
   #texelU
   #sizeOf = () => [1, 1]
-  #materials = []
-  #synth = []
+  #passes = [] // per level
+  #synth = [] // { j, pass }
   #synthTargets = new Map()
   #u1
   #u1SizeU = uniform(new Vector2(1, 1))
-  #rendererState = {}
-  #compiled = new WeakSet() // the passes' nodes compiled or drawn, so a compile skips them
 
   /**
-   * @param {object} context - What the blur builds on, from its SSRNode: `node` itself, its `label`, the chain's
+   * @param {object} context - What the blur builds on, from its trace: the `node` itself, its `label`, the chain's
    *   `levels`, the composite's `env(p, spec, d, e)` (L_env at G-buffer pixel p), the uniforms `u`, the trace's
    *   `camera`, `gBuffer`, `resolution`, `traceResolution`, `perspective` and `record`, its `reflective(spec, depth)`,
-   *   `resolve(p, options)` and `size()`, and `textureNode(texture)`: a texture whose readers render the blur first.
+   *   `resolve(p, options)`, `size()` and `inputs()` (the G-buffer's textures as `{ specular, depth, normals }`), and
+   *   `textureNode(texture)`: a texture whose readers render the blur first.
    */
   constructor(context) {
     this.#ctx = context
     this.#label = context.label
     this.#maxLevelU = uniform(context.levels - 1)
     // attachment 0: (w·Δ, w); attachment 1: (c·λ, c, w·v). w·Δ and the moment (c·λ, c) arrive at each level and are
-    // split there (see passOn); w and w·v are plain local means. A's attachment 2 (R16F): level 0's noise.
+    // split there (see passOn); w and w·v are plain local means. A's attachment 2, while the trace has the full
+    // resolution: level 0's noise.
     this.#targets = [3, 2].map((count) => {
       const target = new RenderTarget(1, 1, { depthBuffer: false, type: HalfFloatType, generateMipmaps: false, count })
-      if (count === 3) target.textures[2].format = RedFormat
       for (const t of target.textures) {
         t.minFilter = LinearMipmapLinearFilter
         t.magFilter = LinearFilter
@@ -261,6 +251,7 @@ export class ReflectionBlur {
     })
     this.#raw = this.#targets.map((t) => t.textures.map((texture) => nodeObject(new RawTextureNode(texture))))
     const [content0, moment0, noise0] = this.#targets[0].textures
+    this.#noise = noise0
     this.#content0 = nodeObject(context.textureNode(content0))
     this.#moment0 = nodeObject(context.textureNode(moment0))
     this.#noise0 = nodeObject(context.textureNode(noise0))
@@ -269,12 +260,12 @@ export class ReflectionBlur {
     this.#texelU = Array.from({ length: BLUR_LEVELS_MAX }, () => uniform(new Vector2(1, 1)))
     // the composite reads U_1
     this.#u1 = nodeObject(context.textureNode(this.#synthTarget(1).texture))
-    this.#materials.push(new NodeMaterial())
+    this.#passes.push(new TexturePass({ name: '', target: this.#targets[0], shade: null }))
     this.rebuild()
     this.setLevels(context.levels)
   }
 
-  /** Names the materials and targets after the SSRNode's label. */
+  /** Names the passes and targets after the ReflectionTraceNode's label. */
   setLabel(label) {
     this.#label = label
     this.#name()
@@ -283,7 +274,7 @@ export class ReflectionBlur {
   /** The chain at `levels` levels: the halvings it lacks, and a re-fit on the next frame. */
   setLevels(levels) {
     this.#levels = levels
-    for (let level = this.#materials.length; level < levels; level++) this.#materials.push(this.#levelPass(level))
+    for (let level = this.#passes.length; level < levels; level++) this.#passes.push(this.#levelPass(level))
     this.#fit = 0
     this.#name()
   }
@@ -293,17 +284,15 @@ export class ReflectionBlur {
    * over the share of the quad's pixels that hit, weighted by w = m·max(F): the chain is blind to which surface a texel
    * belongs to, and a dielectric's Δ (a red ball's lower half, reflecting the lit floor) would otherwise reach a metal
    * floor's blur at the metal's F, 20× too bright. The moment carries the blur level each source asks for, weighted by
-   * its contrast c. Rebuilt when the SSRNode's inputs, resolutionScale or pyramid change, as it resolves inline. A new
-   * colour node changes the material's cache key: needsUpdate alone keeps the compiled shader.
+   * its contrast c. Rebuilt when the trace's inputs, resolutionScale or pyramid change, as it resolves inline.
    */
   rebuild() {
     const ctx = this.#ctx
     const { node, u, env } = ctx
-    const material = this.#materials[0]
-    const out0 = property('vec4')
-    const out1 = property('vec4')
-    const out2 = property('vec4')
-    material.colorNode = Fn(() => {
+    const full = node.resolutionScale === 1
+    this.#keepNoise(full)
+    const { specular, depth, normals } = ctx.inputs()
+    this.#passes[0].rebuild(({ pixel }) => {
       const content = vec4(0).toVar()
       const moment = vec4(0).toVar()
       const mixed = float(0).toVar()
@@ -311,8 +300,7 @@ export class ReflectionBlur {
         const camera = ctx.camera
         const res = ctx.resolution
         const tr = ctx.traceResolution
-        const full = node.resolutionScale === 1
-        const q = floor(screenCoordinate.xy).toVar()
+        const q = pixel
         // the pixel resolved: the quad's first hit, else its first traced pixel; at scale 0.5 its first pixel, where
         // the resolve upsamples the records around it
         let rep = q.mul(2)
@@ -351,12 +339,12 @@ export class ReflectionBlur {
           })
         }
         const p = min(rep, res.sub(1)).toVar()
-        const spec = node.specularNode.load(ivec2(p)).toVar()
-        const d = node.linearDepthNode.load(ivec2(p)).r.toVar()
+        const spec = specular.load(ivec2(p)).toVar()
+        const d = depth.load(ivec2(p)).r.toVar()
         If(ctx.reflective(spec, d), () => {
           const m = blurWeight(spec).toVar()
           If(m.greaterThan(0), () => {
-            const e = node.normalsNode.load(ivec2(p)).toVar()
+            const e = normals.load(ivec2(p)).toVar()
             const w = m.mul(max3(spec.rgb.mul(spec.rgb))).toVar()
             // the shares of the quad that are traced (w's local mean) and that hit (the reflection's coverage)
             const wMean = full ? w.mul(traced).mul(0.25) : w
@@ -413,13 +401,21 @@ export class ReflectionBlur {
           })
         })
       }
-      out0.assign(content)
-      out1.assign(moment)
-      out2.assign(vec4(mixed, 0, 0, 0))
-      return vec4(0)
-    })()
-    material.outputNode = outputStruct(out0, out1, out2)
-    material.needsUpdate = true
+      return full ? [content, moment, vec4(mixed, 0, 0, 0)] : [content, moment]
+    })
+  }
+
+  // The noise's texture is there only while something writes it: with the trace at full resolution
+  #keepNoise(kept) {
+    const [target] = this.#targets
+    if ((target.textures.length === 3) === kept) return
+    target.dispose()
+    if (kept) {
+      // away from the target, it misses the target's resizes
+      Object.assign(this.#noise.image, { width: target.width, height: target.height })
+      target.textures.push(this.#noise)
+    } else target.textures.pop()
+    for (const [level, pass] of this.#passes.entries()) if (chainSlot(level)[0] === 0) pass.rebuild()
   }
 
   // ── In the composite ────────────────────────────────────────────────
@@ -458,74 +454,41 @@ export class ReflectionBlur {
 
   // ── Frame ───────────────────────────────────────────────────────────
 
-  /** Renders the chain once per frame, after the SSRNode's own update; its composite's readers call it. */
-  render(frame) {
-    if (this.#lastFrameId === frame.frameId || this.#ctx.size()[0] === 0) return
+  /** The chain's passes, to run after the trace's: none if this frame has them already. */
+  due(frame) {
+    if (this.#lastFrameId === frame.frameId || this.#ctx.size()[0] === 0) return []
     this.#lastFrameId = frame.frameId
-    const { renderer } = frame
-    this.#fitSize()
-    if (this.#fit < 2) return
-    // a pass drawn has its pipeline: compile() skips it
-    this.#rendererState = RendererUtils.resetRendererState(renderer, this.#rendererState)
-    for (let level = 0; level < this.#fit; level++) {
-      const [target, mip] = chainSlot(level)
-      const material = this.#materials[level]
-      _quadMesh.material = material
-      _quadMesh.name = material.name
-      renderer.setRenderTarget(this.#targets[target], 0, mip)
-      _quadMesh.render(renderer)
-      this.#compiled.add(material.colorNode)
-    }
-    for (const { material, target } of this.#synth) {
-      _quadMesh.material = material
-      _quadMesh.name = material.name
-      renderer.setRenderTarget(target)
-      _quadMesh.render(renderer)
-      this.#compiled.add(material.fragmentNode)
-    }
-    RendererUtils.restoreRendererState(renderer, this.#rendererState)
+    return this.passes()
   }
 
-  /** Compiles the passes not drawn or compiled yet, at the SSRNode's current size: one promise each. */
-  compile(renderer) {
+  /** The chain's passes at the ReflectionTraceNode's current size, in order. */
+  passes() {
     this.#fitSize()
-    if (this.#fit < 2) return []
-    const passes = [
-      ...this.#materials.slice(0, this.#fit).map((material, level) => {
-        const [target, mip] = chainSlot(level)
-        return { material, node: material.colorNode, target: this.#targets[target], mip }
-      }),
-      ...this.#synth.map(({ material, target }) => ({ material, node: material.fragmentNode, target, mip: 0 })),
-    ]
-    return passes
-      .filter(({ node }) => !this.#compiled.has(node))
-      .map(({ material, node, target, mip }) =>
-        compileQuad(renderer, _quadMesh, material, target, mip).then(() => this.#compiled.add(node)),
-      )
+    return this.#fit < 2 ? [] : [...this.#passes.slice(0, this.#fit), ...this.#synth.map(({ pass }) => pass)]
   }
 
   dispose() {
     for (const target of this.#targets) target.dispose()
-    for (const material of this.#materials) material.dispose()
-    for (const { material } of this.#synth) material.dispose()
+    for (const pass of this.#passes) pass.dispose()
+    for (const { pass } of this.#synth) pass.dispose()
     for (const target of this.#synthTargets.values()) target.dispose()
   }
 
   // ── Chain ───────────────────────────────────────────────────────────
 
-  // Names the materials and targets after the label.
+  // Names the passes and targets after the label.
   #name() {
     const label = `${this.#label}.Blur`
     this.#targets.forEach((target, i) => {
       const name = `${label}.${i === 0 ? 'A' : 'B'}`
       target.textures[0].name = name
       target.textures[1].name = `${name}.Moment`
-      if (target.textures[2]) target.textures[2].name = `${name}.Noise`
     })
-    this.#materials.forEach((material, level) => {
-      material.name = level === 0 ? `${label}.Radiance` : `${label}.Level${level}`
+    this.#noise.name = `${label}.Noise`
+    this.#passes.forEach((pass, level) => {
+      pass.name = level === 0 ? `${label}.Radiance` : `${label}.Level${level}`
     })
-    for (const { j, material } of this.#synth) material.name = `${label}.Synthesis${j}`
+    for (const { j, pass } of this.#synth) pass.name = `${label}.Synthesis${j}`
     for (const [j, target] of this.#synthTargets) target.texture.name = `${label}.U${j}`
   }
 
@@ -552,15 +515,12 @@ export class ReflectionBlur {
 
   // Level ℓ: what goes on from level ℓ − 1, halved through HOP_TAPS
   #levelPass(level) {
-    const material = new NodeMaterial()
+    const [target, mipWritten] = chainSlot(level)
     const texel = this.#texelU[level]
     const [from, fromMip] = chainSlot(level - 1)
     const [source, momentSource] = this.#raw[from]
     const mip = float(fromMip)
-    const outC = property('vec4')
-    const outM = property('vec4')
-    material.colorNode = Fn(() => {
-      const p = uv().toVar()
+    const shade = ({ uv: p }) => {
       // each tap goes on by the share its own moment gives and carries that moment along, so the moment reaches as far
       // as the content and what goes on from a texel is what #stayAt doesn't keep there
       const sumC = vec4(0).toVar()
@@ -575,12 +535,9 @@ export class ReflectionBlur {
           sumM.addAssign(vec4(mo.xy.mul(go), mo.zw).mul(wx * wy))
         }
       }
-      outC.assign(sumC)
-      outM.assign(sumM)
-      return vec4(0)
-    })()
-    material.outputNode = chainSlot(level)[0] === 0 ? outputStruct(outC, outM, vec4(0)) : outputStruct(outC, outM)
-    return material
+      return [sumC, sumM]
+    }
+    return new TexturePass({ name: '', target: this.#targets[target], mip: mipWritten, shade })
   }
 
   // The synthesis passes for a chain whose top level is K: U_j = level j + level j + 1 + U_(j+2) read as a cubic
@@ -611,20 +568,18 @@ export class ReflectionBlur {
   // footprint's long axis: smearTaps taps, spaced to add (a² − 1)·σ² to that level's σ² (the aspect a from the plain
   // local mean of w·v at the pass's level).
   #buildSynthesis(K) {
-    for (const s of this.#synth) s.material.dispose()
+    for (const { pass } of this.#synth) pass.dispose()
     this.#synth = []
     const u = this.#ctx.u
     const res = this.#ctx.resolution
     const plan = this.#synthesisPlan(K)
     const uNodes = new Map()
     for (const { j, next } of plan) {
-      const material = new NodeMaterial()
       const items = [{ level: j, read: 'stay' }]
       if (next !== null && j + 1 < next) items.push({ level: j + 1, read: 'stay' })
       if (next === K) items.push({ level: K, read: 'stayBSpline' })
       else if (next !== null) items.push({ level: next, read: 'u' })
-      material.fragmentNode = Fn(() => {
-        const p = uv().toVar()
+      const shade = ({ uv: p }) => {
         const [target, mip] = chainSlot(j)
         const [source, momentSource] = this.#raw[target]
         const wMean = source.sample(p).level(float(mip)).a.toVar()
@@ -672,10 +627,10 @@ export class ReflectionBlur {
         }
         // alpha: the largest of the plain local means of w at this level and the coarser ones
         return vec4(sum, max(wMean, wTop))
-      })()
+      }
       const target = this.#synthTarget(j)
       uNodes.set(j, nodeObject(new RawTextureNode(target.texture)))
-      this.#synth.push({ j, material, target })
+      this.#synth.push({ j, pass: new TexturePass({ name: '', target, shade }) })
     }
     this.#synthFit = K
     this.#name()
@@ -706,7 +661,7 @@ export class ReflectionBlur {
         counts[target] = Math.max(counts[target], mip + 1)
       }
       this.#targets.forEach((target, i) => {
-        for (const t of target.textures) {
+        for (const t of i === 0 ? [...new Set([...target.textures, this.#noise])] : target.textures) {
           t.mipmaps.length = 0
           for (let k = 0; k < counts[i]; k++) t.mipmaps.push({})
         }
@@ -730,7 +685,7 @@ export class ReflectionBlur {
     this.#maxLevelU.value = fit - 1
     if (fit >= 2) {
       if (this.#synthFit !== fit - 1) this.#buildSynthesis(fit - 1)
-      for (const { j, target } of this.#synth) target.setSize(...this.#sizeOf(j))
+      for (const { j, pass } of this.#synth) pass.target.setSize(...this.#sizeOf(j))
       this.#u1SizeU.value.set(...this.#sizeOf(1))
     }
   }
@@ -764,11 +719,13 @@ export class ReflectionBlur {
       // where hits and misses alternate, the sharp share is level 0's mean over about 8×8 px instead of the pixel's own
       // Δ: holes and speckle take the hits around them. A mean, unlike a wider blur of those sources, adds no light
       // where it meets the sharp ones around.
-      noise.assign(this.#noise0.sample(uv0).level(0).r.mul(t))
-      If(noise.greaterThan(0).and(stays.greaterThan(0)), () => {
-        const G = bsplineRead((at) => this.#content0.sample(at).level(0), uv0, this.#sizeU[0])
-        gathered.assign(G.rgb.div(max(G.a, 1e-6)))
-      })
+      if (this.#ctx.node.resolutionScale === 1) {
+        noise.assign(this.#noise0.sample(uv0).level(0).r.mul(t))
+        If(noise.greaterThan(0).and(stays.greaterThan(0)), () => {
+          const G = bsplineRead((at) => this.#content0.sample(at).level(0), uv0, this.#sizeU[0])
+          gathered.assign(G.rgb.div(max(G.a, 1e-6)))
+        })
+      }
     })
   }
 }

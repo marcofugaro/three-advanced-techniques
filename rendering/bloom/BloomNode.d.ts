@@ -63,10 +63,7 @@ export declare class BloomNode extends Node<'vec4'> {
 
   /** The composited bloom as a texture node. */
   getTextureNode(): TextureNode
-  /**
-   * Compiles the node's passes ahead of their first frame. Await it before rendering: each pass's target stays bound
-   * while it compiles. Optional.
-   */
+  /** Compiles the node's passes ahead of their first frame. Await it before rendering anything. Optional. */
   compileAsync(renderer: Renderer): Promise<void>
 }
 

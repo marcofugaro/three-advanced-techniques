@@ -47,11 +47,13 @@ import GUI from 'lil-gui'
 import Stats from 'stats-gl'
 import { bloom } from '../rendering/bloom/BloomNode.js'
 import { taau } from '../rendering/taau/TAAUNode.js'
-import { ssr, ssrGBuffer, ssrReflectionDelta } from '../rendering/screen-space-reflections/SSRNode.js'
+import { ssrGBuffer } from '../rendering/screen-space-reflections/SSRNode.js'
+import { reflectionTrace } from '../rendering/screen-space-reflections/utils/ReflectionTraceNode.js'
+import { StatsGPUTimer } from '../utils/StatsGPUTimer.js'
 
 // ---- Neon Hallway: a corridor of orange neon arches over a glossy floor, its reflections blurred ----
 //
-// The floor is the only glossy surface. SSRNode traces its reflections sharp, then the composite blurs each
+// The floor is the only glossy surface. SSRNode's trace finds its reflections sharp, then the composite blurs each
 // reflected point by how far it stands behind the mirror, stretched down the floor at grazing angles: every
 // tube's reflection starts sharp at its foot and widens and smears toward the camera, until the streaks merge
 // into two orange sheets either side of a cool centre.
@@ -119,9 +121,10 @@ document.body.appendChild(renderer.domElement)
 await renderer.init()
 
 const canTimestamp = renderer.hasFeature('timestamp-query')
-const stats = new Stats({ trackGPU: canTimestamp })
+const stats = new Stats({ trackGPU: canTimestamp, trackCPT: canTimestamp })
 document.body.appendChild(stats.dom)
 stats.init(renderer)
+const gpuTimer = new StatsGPUTimer(renderer)
 
 const scene = new THREE.Scene()
 
@@ -840,7 +843,7 @@ const sceneVelocity = scenePass.getTextureNode('velocity')
 // blur as wide as its roughness, fading in from three's floor (0.045) to 0.15, and hold up to the slider's end:
 // with no environment to fall back on, a faded reflection leaves the floor dark. Down the floor they stretch by
 // 1/N·V, up to the 3.58:1 that 8 taps reach.
-const reflections = ssr(sceneColor, scenePass, {
+const reflections = reflectionTrace(sceneColor, scenePass, {
   roughnessFadeStart: 0.6,
   roughnessCutoff: 0.8,
   smear: 1,
@@ -860,7 +863,7 @@ const whiten = (c) => {
 
 // With no environment the reflection adds F·Δ = F·c·L_ssr where it hits, blurred; a miss adds nothing.
 const fresnel = scenePass.getTextureNode('ssrSpecular').rgb.pow2() // ssrSpecular holds √F
-const added = ssrReflectionDelta(reflections, null).rgb.mul(fresnel)
+const added = reflections.getReflectionDeltaNode(null).rgb.mul(fresnel)
 // A grade on the reflection, not physics: more saturated, keeping some of orange's green; orange and azure
 // cancel where they overlap, each down to 40%; warm at grazing angles, where the cool channels keep a share of the
 // red or a tenth of their own, and azure facing the eye; peaks yellowed and rolled off below 1, where Neutral
@@ -1008,7 +1011,7 @@ function setDebug(enabled) {
   gui.show(enabled)
   stats.dom.style.display = enabled ? '' : 'none'
   controls.enabled = enabled
-  renderer.backend.trackTimestamp = canTimestamp && enabled
+  gpuTimer.enabled = canTimestamp && enabled
 }
 const debugController = gui.add(params, 'debug').name('Debug (P)').onChange(setDebug)
 // Captured ahead of lil-gui's controls, which keep key events from going past them. Text fields keep their keys.
@@ -1063,6 +1066,6 @@ renderer.setAnimationLoop((time) => {
   pipeline.render()
   if (!params.debug) return
   stats.update()
-  if (renderer.backend.trackTimestamp) renderer.resolveTimestampsAsync('render')
+  if (gpuTimer.enabled) gpuTimer.update()
 })
 loading.done()

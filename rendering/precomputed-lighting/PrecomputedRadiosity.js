@@ -84,7 +84,7 @@ import {
   vertexIndex,
 } from 'three/tsl'
 import { CENTER, MeshBVH } from 'three-mesh-bvh'
-import { executeWorker } from './utils/executeWorker.js'
+import { executeWorker } from '../../utils/executeWorker.js'
 import {
   DIRECTIONAL,
   ENVIRONMENT,

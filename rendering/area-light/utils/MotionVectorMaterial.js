@@ -81,13 +81,11 @@ import {
  * MotionHistory keeps what the last frame drew, per object, skeleton and InstancedMesh, on a frame counter of its own:
  * any number of passes between beginFrame() and endFrame() shift it once, and anything not drawn in the previous frame
  * (or the frame after reset()) gets no motion of its own instead of a jump over several frames. Draws outside a frame,
- * such as renderer.compileAsync()'s, read it without shifting it. three's frameId can't serve: compileAsync() advances
- * it.
+ * such as renderer.compileAsync()'s, read it without shifting it. three's frameId can't serve: it
+ * advances on every animation tick, rendered or not.
  *
- * Nothing here reads or writes three's motion state. VelocityNode copies each object's matrixWorld into its previous
- * matrix after every draw that reads it, with no frame guard, and an MRT key named 'velocity' turns on unguarded copies
- * of the previous instance matrices: either one in an extra pass erases the object and instance motion of the host's
- * own velocity pass.
+ * Nothing here reads or writes three's motion state: an MRT key named 'velocity' turns on unguarded copies of the
+ * previous instance matrices, which in an extra pass would erase the instance motion of the host's own velocity pass.
  *
  * three shares one NodeBuilderState between objects with the same material, attribute layout and bone count, so every
  * per-object input (the previous matrixWorld, matrixWorld·bindMatrixInverse, bone and instance matrices) is bound at
@@ -605,7 +603,9 @@ function sourceEntry(material, shadow) {
   entry.version = material.version
 
   const mapAlpha = material.alphaTest > 0 && material.map?.isTexture === true
-  const colorNode = material.colorNode?.isNode === true ? material.colorNode : null
+  // a shadow map takes the colorNode's alpha only from materials that use alpha
+  const usesAlpha = !shadow || material.transparent === true || material.alphaTest > 0 || material.alphaHash === true
+  const colorNode = usesAlpha && material.colorNode?.isNode === true ? material.colorNode : null
   const maskShadowNode = shadow && material.maskShadowNode?.isNode === true ? material.maskShadowNode : null
   const mask = maskShadowNode ?? (material.maskNode?.isNode === true ? material.maskNode : null)
   const castShadowNode = shadow && material.castShadowNode?.isNode === true ? material.castShadowNode : null

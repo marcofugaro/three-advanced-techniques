@@ -30,6 +30,7 @@ Bloom's cost is memory traffic: every pass writes a texture and the next one rea
 - **One pass per mip.** Only the first mip keeps the usual horizontal-then-vertical blur; each wider mip is a single small blur of the one before.
 - **Smaller wide mips.** The wide mips are so smooth they're stored at a quarter of the usual pixels.
 - **Fewer texture reads.** Where it can, two neighbouring blur weights share one filtered read.
+- **All in one go.** The GPU spends time starting and ending every pass, however small its texture. On WebGPU the 8 run back to back inside a single compute pass, so that's paid once. A `highPassFn` of your own is drawn in a pass before them, so it can use everything a material can.
 
 ## What it improves
 

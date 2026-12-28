@@ -72,10 +72,10 @@
     <script type="importmap">
       {
         "imports": {
-          "three": "https://cdn.jsdelivr.net/npm/three@0.187.0/build/three.webgpu.js",
-          "three/webgpu": "https://cdn.jsdelivr.net/npm/three@0.187.0/build/three.webgpu.js",
-          "three/tsl": "https://cdn.jsdelivr.net/npm/three@0.187.0/build/three.tsl.js",
-          "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.187.0/examples/jsm/",
+          "three": "https://cdn.jsdelivr.net/npm/three@0.188.0/build/three.webgpu.js",
+          "three/webgpu": "https://cdn.jsdelivr.net/npm/three@0.188.0/build/three.webgpu.js",
+          "three/tsl": "https://cdn.jsdelivr.net/npm/three@0.188.0/build/three.tsl.js",
+          "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.188.0/examples/jsm/",
           "lil-gui": "https://cdn.jsdelivr.net/npm/lil-gui@0.21.0/dist/lil-gui.esm.js",
           "stats-gl": "https://cdn.jsdelivr.net/npm/stats-gl@4.2.3/+esm"
         }
@@ -99,6 +99,7 @@
       import Stats from 'stats-gl'
       import { ControlPanel } from '../../utils/ControlPanel.js'
       import { syncUnjitteredProjection, taau } from './TAAUNode.js'
+      import { StatsGPUTimer } from '../../utils/StatsGPUTimer.js'
 
       // ---- A seamless backdrop in the sun: a pendulum wave on wires thinner than a pixel, a chrome sphere, a string sculpture ----
 
@@ -129,6 +130,7 @@
       stats.averageFps.logs.push(60)
       document.body.appendChild(stats.dom)
       stats.init(renderer)
+      const gpuTimer = new StatsGPUTimer(renderer)
 
       const scene = new THREE.Scene()
       scene.fog = new THREE.FogExp2('#c6d1dc', 0.006) // the haze toward the horizon
@@ -157,7 +159,7 @@
 
       const sky = new SkyMesh()
       sky.scale.setScalar(1000)
-      sky.turbidity.value = 3
+      sky.mieCoefficient.value = 0.0075
       sky.sunPosition.value.copy(SUN)
       scene.add(sky)
 
@@ -532,7 +534,7 @@
 
         pipeline.render()
         stats.update()
-        renderer.resolveTimestampsAsync('render')
+        gpuTimer.update()
       })
       // off once the scene has drawn: its shaders compile on the first frame, behind the loading screen
       loading.done()

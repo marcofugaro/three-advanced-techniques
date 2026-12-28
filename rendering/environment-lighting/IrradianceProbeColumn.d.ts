@@ -4,16 +4,16 @@
 //   const probes = new IrradianceProbeColumn([0.25, 0.85, 1.45]) // heights along local +y
 //   probes.position.set(pivot.x, 0, pivot.z) // the axis: the column's position and +y
 //   probes.update(renderer, environmentScene) // again whenever the scene changes
-//   material.contextNode = probes.irradianceContext // standard and physical materials with an environment
+//   material.contextNode = probes.irradianceContext // opaque standard and physical materials with an environment
 //   scene.add(new IrradianceProbeColumnHelper(probes))
 
 import {
   ContextNode,
   CubeRenderTarget,
-  LightProbe,
   Node,
   Object3D,
   Renderer,
+  SphericalHarmonics3,
   TextureDataType,
   UniformNode,
   Vector3,
@@ -37,6 +37,14 @@ export interface IrradianceProbeColumnOptions {
 export interface IrradianceProbeCaptureOptions {
   /** The faces from `first` up to `end`, exclusive, in CubeCamera's order (px, nx, py, ny, pz, nz). Default [0, 6]. */
   faces?: [first: number, end: number]
+}
+
+export interface IrradianceProbeCoefficients {
+  /** The coefficients, in three's convention. */
+  sh: SphericalHarmonics3
+  /** The probe's world position. */
+  position: Vector3
+  name: string
 }
 
 export declare class IrradianceProbeColumn extends Object3D {
@@ -73,7 +81,7 @@ export declare class IrradianceProbeColumn extends Object3D {
   set windowing(value: number)
 
   /**
-   * A ContextNode under which standard and physical materials lit by an environment (envNode, envMap or
+   * A ContextNode under which opaque standard and physical materials lit by an environment (envNode, envMap or
    * scene.environment) take their indirect diffuse from the probes, × envIntensity and AO. Assign it to a material's, a
    * scene pass's or the renderer's `contextNode`. The same node for the same `perVertex`.
    */
@@ -101,14 +109,14 @@ export declare class IrradianceProbeColumn extends Object3D {
 
   /**
    * The irradiance at a point and a unit world normal, blended between the probes around the point's height: what
-   * three's iblIrradiance holds, before envIntensity. Defaults to positionWorld and normalWorld.
+   * three's environment adds to the irradiance, before envIntensity. Defaults to positionWorld and normalWorld.
    */
   getIrradianceAt(position?: Node<'vec3'>, normal?: Node<'vec3'>): Node<'vec3'>
   /** Probe `index`'s irradiance at a unit world normal, unblended. Defaults to normalWorld. */
   getProbeIrradianceAt(index: number, normal?: Node<'vec3'>): Node<'vec3'>
 
-  /** The coefficients, read back: a LightProbe per probe at its position. */
-  readLightProbes(renderer: Renderer): Promise<LightProbe[]>
+  /** The coefficients, read back: `sh`, in three's convention, and the world position of each probe. */
+  readLightProbes(renderer: Renderer): Promise<IrradianceProbeCoefficients[]>
 
   /** Frees the captures, passes and buffers. */
   dispose(): void

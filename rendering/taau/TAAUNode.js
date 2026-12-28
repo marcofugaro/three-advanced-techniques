@@ -31,7 +31,7 @@
  *   await taauNode.compileAsync(renderer) // optional: compiles the passes ahead of the first frame
  *
  * The numeric settings are uniforms: changing them never recompiles. On the next frame, `bicubicHistory`,
- * `reactiveNode` and `stableOutput` rebuild the node's passes, and `jitterPhases` and `clipColorSpace` take effect.
+ * `reactiveNode`, `stableOutput` and `clipColorSpace` rebuild the node's passes, and `jitterPhases` takes effect.
  *
  * After Karis, "High Quality Temporal Supersampling" (2014), and AMD's FidelityFX Super Resolution 2 (2022).
  */
@@ -53,6 +53,8 @@ import {
   Node,
   UnsignedInt101111Type,
   Vector2,
+  Vector4,
+  WebGPUCoordinateSystem,
 } from 'three/webgpu'
 import {
   Fn,
@@ -61,9 +63,8 @@ import {
   OnBeforeRenderPipeline,
   context,
   convertToTexture,
-  exp,
+  exp2,
   float,
-  getViewPosition,
   ivec2,
   logarithmicDepthToViewZ,
   luminance,
@@ -73,6 +74,7 @@ import {
   outputStruct,
   passTexture,
   property,
+  reciprocal,
   texture,
   uv,
   uniform,
@@ -84,12 +86,8 @@ import {
   viewZToReversedPerspectiveDepth,
 } from 'three/tsl'
 import { compileQuad } from '../../utils/compileQuad.js'
-import {
-  clipAABB,
-  computeHaltonOffsets,
-  flickerReduction,
-  sampleCurrentDepth,
-} from 'three/addons/tsl/utils/TAAUtils.js'
+import { haltonSequence } from 'three/addons/math/Halton.js'
+import { sampleCurrentDepth } from 'three/addons/tsl/utils/TAAUtils.js'
 
 const _quadMesh = /*@__PURE__*/ new QuadMesh()
 const _size = /*@__PURE__*/ new Vector2()
@@ -211,6 +209,9 @@ const _clipColorSpaces = {
   rgb: [/*@__PURE__*/ new Matrix3(), /*@__PURE__*/ new Matrix3()],
 }
 
+const LOG2E = Math.log2(Math.E)
+const _matrix = /*@__PURE__*/ new Matrix4()
+
 // The camera's projection without the jitter, for three's `velocity` node. One matrix for every TAAUNode: a scene
 // material compiles `uniform(projectionMatrix)` once, so a matrix owned by one node would leave it reading a disposed
 // node's frozen copy once another replaces it, and a later FOV or aspect change would read as motion.
@@ -233,8 +234,7 @@ class TAAUNode extends Node {
   #built = null // what the materials were built for
   #cameraNearFar
   #clipColorSpace
-  #clipMatrix
-  #clipMatrixInverse
+  #clipToWebGPU = true // getViewPosition's clip-space convention, picked in setup()
   #compiling = null // the compileAsync() in flight
   #disposed = false
   #drawn = new Set() // the materials a frame drew since they were built
@@ -255,6 +255,8 @@ class TAAUNode extends Node {
   #reactiveNode = null
   #renderTargets = []
   #reprojectionMatrix
+  #reprojectedZ
+  #reprojectedW
   #resolveMaterial
   #reversedDepth = false
   #seedMaterial
@@ -310,15 +312,12 @@ class TAAUNode extends Node {
     this.velocityNode = velocityNode
     this.camera = camera
 
-    // the colour transform of the second variance clip; see `clipColorSpace`
-    this.#clipMatrix = uniform(new Matrix3())
-    this.#clipMatrixInverse = uniform(new Matrix3())
-    this.#clipColorSpace = 'rgb'
-    this.clipColorSpace = 'ycocg'
+    // the colour space of the second variance clip; see `clipColorSpace`
+    this.#clipColorSpace = 'ycocg'
 
     this.#jitterIndex = 0
     this.#jitterOffset = uniform(new Vector2())
-    this.#haltonOffsets = computeHaltonOffsets(this.#jitterPhases)
+    this.#haltonOffsets = haltonSequence(2, 3, this.#jitterPhases)
 
     // The history and aux nodes, and the published one without `stableOutput`, are repointed every frame. That is safe
     // because `TextureNode.sample()` clones with `referenceNode = getBase()` and the `value` getter proxies through it,
@@ -365,6 +364,8 @@ class TAAUNode extends Node {
 
     // One CPU-side mat4 instead of two chained per-fragment multiplies.
     this.#reprojectionMatrix = uniform(new Matrix4())
+    this.#reprojectedZ = uniform(new Vector4())
+    this.#reprojectedW = uniform(new Vector4())
 
     this.#needsPostProcessingSync = false
 
@@ -402,7 +403,7 @@ class TAAUNode extends Node {
     }
     if (count === this.#jitterPhases) return
     this.#jitterPhases = count
-    this.#haltonOffsets = computeHaltonOffsets(count)
+    this.#haltonOffsets = haltonSequence(2, 3, count)
     this.#jitterIndex %= count
   }
 
@@ -440,7 +441,7 @@ class TAAUNode extends Node {
 
   /**
    * `'ycocg'` clips the history to the neighbourhood's YCoCg box as well as its RGB one, keeping at most what either
-   * would; `'rgb'` clips to RGB only.
+   * would; `'rgb'` clips to RGB only. Rebuilds the node's passes.
    * @type {string}
    */
   get clipColorSpace() {
@@ -454,8 +455,6 @@ class TAAUNode extends Node {
       return
     }
     this.#clipColorSpace = name
-    this.#clipMatrix.value.copy(matrices[0])
-    this.#clipMatrixInverse.value.copy(matrices[1])
   }
 
   // ── Targets ─────────────────────────────────────────────────────────
@@ -572,6 +571,12 @@ class TAAUNode extends Node {
     // here, and the resolve below reads them — so they are only retired at the
     // very end of this method.
     this.#reprojectionMatrix.value.copy(this.camera.matrixWorldInverse).multiply(this.#previousCameraWorldMatrix.value)
+    // a previous clip-space point's view Z in this frame is (z · clip) / (w · clip): the rows of the reprojection
+    // through the previous inverse projection, so the shaders skip both matrix products
+    const unproject = this.#previousCameraProjectionMatrixInverse.value.elements
+    const rows = _matrix.multiplyMatrices(this.#reprojectionMatrix.value, this.#previousCameraProjectionMatrixInverse.value).elements
+    this.#reprojectedZ.value.set(rows[2], rows[6], rows[10], rows[14])
+    this.#reprojectedW.value.set(unproject[3], unproject[7], unproject[11], unproject[15])
 
     const beautyRenderTarget = this.#beautyRenderTarget()
 
@@ -766,6 +771,7 @@ class TAAUNode extends Node {
 
     this.#reversedDepth = renderer.reversedDepthBuffer === true
     this.#logarithmicDepth = renderer.logarithmicDepthBuffer === true
+    this.#clipToWebGPU = renderer.coordinateSystem === WebGPUCoordinateSystem || this.#reversedDepth
   }
 
   #beautyRenderTarget() {
@@ -796,6 +802,8 @@ class TAAUNode extends Node {
       this.#logarithmicDepth,
       this.camera.isOrthographicCamera === true,
       isBilinear(this.beautyNode.value),
+      this.#clipColorSpace,
+      this.#clipToWebGPU,
     ].join()
   }
 
@@ -841,8 +849,24 @@ class TAAUNode extends Node {
         : viewZToPerspectiveDepth(viewZ, near, far)
     }
 
-    const toClipSpace = (c) => vec4(this.#clipMatrix.mul(c.rgb), c.a)
-    const fromClipSpace = (c) => vec4(this.#clipMatrixInverse.mul(c.rgb), c.a)
+    // The previous frame's view position at `uvNode` and its stored depth, reprojected into this frame's view: its Z.
+    // getViewPosition's clip point, through the rows updateBefore() folds.
+    const clipToWebGPU = this.#clipToWebGPU
+    const reprojectedViewZ = (uvNode, depth) => {
+      const xy = vec2(uvNode.x, uvNode.y.oneMinus()).mul(2).sub(1)
+      const clip = vec4(xy, clipToWebGPU ? depth : depth.mul(2).sub(1), 1).toVar()
+      return this.#reprojectedZ.dot(clip).div(this.#reprojectedW.dot(clip))
+    }
+
+    // the clip colour space's matrices as constants, rows first; RGB's identity costs nothing
+    const [toClip, fromClip] = _clipColorSpaces[this.#clipColorSpace].map((m) => {
+      const e = m.elements // column-major
+      return [0, 1, 2].map((row) => [e[row], e[row + 3], e[row + 6]])
+    })
+    const identity = this.#clipColorSpace === 'rgb'
+    const transform = (rows, c) => vec4(...rows.map(([r, g, b]) => vec3(r, g, b).dot(c.rgb)), c.a)
+    const toClipSpace = (c) => (identity ? c : transform(toClip, c))
+    const fromClipSpace = (c) => (identity ? c : transform(fromClip, c))
 
     // --- neighbourhood: once per input texel ---
     //
@@ -886,10 +910,11 @@ class TAAUNode extends Node {
       const farthestViewZ = toViewZ(farthestDepth, near, far)
       const isEdge = closestViewZ.sub(farthestViewZ).abs().greaterThan(closestViewZ.abs().mul(this.edgeDetectTolerance))
 
+      // the colours' sum, their squares and their cross products (rg, rb, gb): the clip space's variances follow from
+      // this covariance, so no tap is transformed
       const moment1 = vec4(0).toVar()
-      const moment2 = vec4(0).toVar()
-      const clipMoment1 = vec4(0).toVar()
-      const clipMoment2 = vec4(0).toVar()
+      const moment2 = vec3(0).toVar()
+      const cross = vec3(0).toVar()
       // Per-tap luma, in `_offsets` order, for the thin-feature lock.
       const tapLumas = []
 
@@ -899,22 +924,28 @@ class TAAUNode extends Node {
         const c = this.beautyNode.load(tap).max(0).toVar()
 
         moment1.addAssign(c)
-        moment2.addAssign(c.pow2())
-
-        const clipColor = toClipSpace(c)
-        clipMoment1.addAssign(clipColor)
-        clipMoment2.addAssign(clipColor.pow2())
+        moment2.addAssign(c.rgb.pow2())
+        cross.addAssign(c.rrg.mul(c.gbb))
 
         tapLumas.push(luminance(c.rgb).toVar())
       }
 
       // Floored at 1e-6 rather than 0: a perfectly flat neighbourhood would
       // otherwise give a zero-width clip box and reject all history.
-      const N = float(_offsets.length)
-      const mean = moment1.div(N)
-      const spread = moment2.div(N).sub(mean.pow2()).max(1e-6).sqrt()
-      const clipMean = clipMoment1.div(N)
-      const clipSpread = clipMoment2.div(N).sub(clipMean.pow2()).max(1e-6).sqrt()
+      const invN = 1 / _offsets.length
+      const mean = moment1.mul(invN).toVar()
+      const variance = moment2.mul(invN).sub(mean.rgb.pow2()).toVar()
+      const covariance = cross.mul(invN).sub(mean.rrg.mul(mean.gbb)).toVar()
+      const spread = variance.max(1e-6).sqrt()
+      // var(a·c) = Σ a_i² var_i + 2 Σ a_i a_j cov_ij, per clip axis
+      const clipVariance = identity
+        ? variance
+        : vec3(
+            ...toClip.map(([r, g, b]) =>
+              vec3(r * r, g * g, b * b).dot(variance).add(vec3(2 * r * g, 2 * r * b, 2 * g * b).dot(covariance)),
+            ),
+          )
+      const clipSpread = clipVariance.max(1e-6).sqrt()
 
       // The median ignores the feature itself: a sub-texel feature that drops
       // out of this frame's jittered raster barely moves it.
@@ -931,7 +962,7 @@ class TAAUNode extends Node {
       for (let i = 0; i < _offsets.length; i++) {
         if (i === 4) continue
         const l = tapLumas[i]
-        similar[i] = max(l, nucleusLuma).div(min(l, nucleusLuma).max(1e-6)).lessThan(this.lockSimilarity).toVar()
+        similar[i] = max(l, nucleusLuma).lessThan(min(l, nucleusLuma).max(1e-6).mul(this.lockSimilarity)).toVar()
         dissimilarMin = min(dissimilarMin, similar[i].select(float(1e9), l))
         dissimilarMax = max(dissimilarMax, similar[i].select(float(0), l))
       }
@@ -963,9 +994,7 @@ class TAAUNode extends Node {
     // --- resolve: once per output pixel ---
 
     const colorOutput = property('vec4')
-    // Three channels for an rg11b10ufloat aux. It also keeps these shaders from
-    // matching an older version's: three r187 keys a render pipeline on its
-    // shader and the first attachment's format only.
+    // Three channels for an rg11b10ufloat aux
     const halfAux = auxType === HalfFloatType
     const auxOutput = property(halfAux ? 'vec4' : 'vec3')
     const auxValue = (lockLuma, accum, lock) => (halfAux ? vec4(lockLuma, accum, lock, 1) : vec3(lockLuma, accum, lock))
@@ -973,6 +1002,22 @@ class TAAUNode extends Node {
     const outputNode = this.stableOutput
       ? outputStruct(colorOutput, auxOutput, colorOutput)
       : outputStruct(colorOutput, auxOutput)
+
+    // TAAUtils' clipAABB and flickerReduction inline, each shared divisor taken once as a reciprocal
+    const clipBox = (center, color, lo, hi) => {
+      const pClip = vec4(hi.rgb.add(lo.rgb).mul(0.5), center.a).toVar()
+      const eClip = hi.rgb.sub(lo.rgb).mul(0.5).add(1e-7)
+      const vClip = color.sub(pClip).toVar()
+      const unit = vClip.xyz.div(eClip).abs()
+      const maxUnit = max(unit.x, unit.y, unit.z).toVar()
+      return maxUnit.greaterThan(1).select(pClip.add(vClip.mul(reciprocal(maxUnit))), color)
+    }
+    const blend = (current, history, weight) => {
+      const compressed = (c) => c.mul(reciprocal(max(c.r, c.g, c.b).add(1)))
+      const weightCurrent = weight.div(luminance(compressed(current).rgb).add(1)).toVar()
+      const weightHistory = weight.oneMinus().div(luminance(compressed(history).rgb).add(1)).toVar()
+      return current.mul(weightCurrent).add(history.mul(weightHistory)).mul(reciprocal(max(weightCurrent.add(weightHistory), 0.00001)))
+    }
 
     // 5-tap optimized Catmull-Rom. Sharper than a bilinear tap across
     // reprojections, which matters more here than in TRAA because an upscaler
@@ -1014,7 +1059,7 @@ class TAAUNode extends Node {
 
       // Clamp to >= 0: Catmull-Rom's negative lobes (w0, w3) can ring into
       // negative RGB on high-contrast HDR edges, showing as dark fringing.
-      return sA.add(sB).add(sC).add(sD).add(sE).div(totalWeight).max(0)
+      return sA.add(sB).add(sC).add(sD).add(sE).mul(reciprocal(totalWeight)).max(0)
     })
 
     const bilinearReconstruction = isBilinear(this.beautyNode.value)
@@ -1046,7 +1091,7 @@ class TAAUNode extends Node {
       const spread = spreadNode.load(statsTexel).toVar()
       const clipStats = clipSpreadNode.load(statsTexel).toVar()
       const clipSpread = vec3(clipStats.xy, motion.w)
-      const dilatedIndex = motion.z.div(4).floor().toVar()
+      const dilatedIndex = motion.z.mul(0.25).floor().toVar()
       const flags = motion.z.sub(dilatedIndex.mul(4))
 
       const offsetUV = motion.xy
@@ -1054,25 +1099,21 @@ class TAAUNode extends Node {
 
       // the dilated depth at full precision, as sampleCurrentDepth converts it
       const dilationCenter = closestTapF.clamp(vec2(1), inputSizeF.sub(vec2(2))).toVar()
-      const dilatedTexel = dilationCenter.add(vec2(dilatedIndex.div(3).floor(), dilatedIndex.mod(3)).sub(1))
+      // the index's row and column, 0-2 each: 1/3 rounds up in float, so the floor is exact on 0-8
+      const dilatedRow = dilatedIndex.mul(1 / 3).floor()
+      const dilatedTexel = dilationCenter.add(vec2(dilatedRow, dilatedIndex.sub(dilatedRow.mul(3))).sub(1))
       let closestDepth = this.depthNode.load(dilatedTexel).r
       if (reversedDepthBuffer) closestDepth = closestDepth.oneMinus()
       if (logarithmicDepthBuffer) {
         closestDepth = viewZToPerspectiveDepth(logarithmicDepthToViewZ(closestDepth, near, far), near, far)
       }
       const closestViewZ = toViewZ(closestDepth, near, far).toVar()
-      const isEdge = flags.mod(2).greaterThan(0.5)
+      const isEdge = flags.sub(flags.mul(0.5).floor().mul(2)).greaterThan(0.5)
       const isRidge = flags.greaterThan(1.5)
 
       // Scale-invariant depth tests in linear view space: a tolerance
       // proportional to local depth.
-      const previousDepth = readPreviousDepth(historyUV, near, far)
-      const previousPositionView = getViewPosition(
-        historyUV,
-        previousDepth,
-        this.#previousCameraProjectionMatrixInverse,
-      )
-      const previousViewZ = this.#reprojectionMatrix.mul(vec4(previousPositionView, 1)).z
+      const previousViewZ = reprojectedViewZ(historyUV, readPreviousDepth(historyUV, near, far))
 
       const depthScale = closestViewZ.abs()
       const depthDelta = closestViewZ.sub(previousViewZ).abs()
@@ -1086,15 +1127,16 @@ class TAAUNode extends Node {
       // distance from the output pixel center to each tap's *jittered* sample
       // center. sigma is in OUTPUT pixels, converted by the upscale ratio and floored.
       const sigma = max(this.kernelSigma.mul(ratio), this.kernelSigmaFloor)
-      const invTwoSigmaSq = float(-0.5).div(sigma.mul(sigma)).toConst()
+      // exp(x) as exp2(x log2 e), the constant folded in
+      const invTwoSigmaSq = float(-0.5 * LOG2E).div(sigma.mul(sigma)).toConst()
 
       // from the closest tap's sample center to the output pixel center, in input pixels
       const d = pIn.sub(closestTapF.add(vec2(0.5).add(this.#jitterOffset))).toVar()
 
       // The kernel is separable: per axis, the weights of taps -1, 0 and +1.
-      const wm = exp(d.add(1).pow2().mul(invTwoSigmaSq)).toVar()
-      const w0 = exp(d.pow2().mul(invTwoSigmaSq)).toVar()
-      const wp = exp(d.sub(1).pow2().mul(invTwoSigmaSq)).toVar()
+      const wm = exp2(d.add(1).pow2().mul(invTwoSigmaSq)).toVar()
+      const w0 = exp2(d.pow2().mul(invTwoSigmaSq)).toVar()
+      const wp = exp2(d.sub(1).pow2().mul(invTwoSigmaSq)).toVar()
 
       let currentColor
       if (bilinearReconstruction) {
@@ -1113,7 +1155,7 @@ class TAAUNode extends Node {
           .add(fetch(b.x, a.y).mul(w0p.x.mul(wm.y)))
           .add(fetch(b.x, b.y).mul(w0p.x.mul(w0p.y)))
         const sumWeight = wm.x.add(w0p.x).mul(wm.y.add(w0p.y))
-        currentColor = sum.div(sumWeight.max(1e-5)).toVar()
+        currentColor = sum.mul(reciprocal(sumWeight.max(1e-5))).toVar()
       } else {
         const weights = [wm, w0, wp]
         const sumColor = vec4(0).toVar()
@@ -1124,7 +1166,7 @@ class TAAUNode extends Node {
           sumColor.addAssign(this.beautyNode.load(tap).max(0).mul(w))
           sumWeight.addAssign(w)
         }
-        currentColor = sumColor.div(sumWeight.max(1e-5)).toVar()
+        currentColor = sumColor.mul(reciprocal(sumWeight.max(1e-5))).toVar()
       }
 
       // How well this frame's samples covered this output pixel: FSR2's
@@ -1146,14 +1188,14 @@ class TAAUNode extends Node {
       // The RGB clip, then (with `clipColorSpace` 'ycocg') the YCoCg box as
       // well. Neither box contains the other, so clipping against both keeps
       // at most what either would.
-      const rgbClippedHistory = clipAABB(mean, historyColor, minColor, maxColor)
+      const rgbClippedHistory = clipBox(mean, historyColor, minColor, maxColor)
       // The clip space is linear, so the mean's transform is the transformed colours' mean.
       const clipMean = toClipSpace(mean)
       const clipVariance = vec4(clipSpread.rgb.mul(varianceGamma), 0)
       const clipMin = clipMean.sub(clipVariance)
       const clipMax = clipMean.add(clipVariance)
       const clippedHistoryColor = fromClipSpace(
-        clipAABB(clipMean, toClipSpace(rgbClippedHistory), clipMin, clipMax),
+        clipBox(clipMean, toClipSpace(rgbClippedHistory), clipMin, clipMax),
       )
 
       // Thin-feature lock. Variance clipping would destroy a sub-pixel feature,
@@ -1214,12 +1256,7 @@ class TAAUNode extends Node {
             [1, 1],
           ]) {
             const tapUV = footprintBase.add(vec2(dx, dy)).add(0.5).div(inputSizeF).clamp(0, 1)
-            const tapPosition = getViewPosition(
-              tapUV,
-              readPreviousDepth(tapUV, near, far),
-              this.#previousCameraProjectionMatrixInverse,
-            )
-            const tapViewZ = this.#reprojectionMatrix.mul(vec4(tapPosition, 1)).z
+            const tapViewZ = reprojectedViewZ(tapUV, readPreviousDepth(tapUV, near, far))
             closestDelta.assign(min(closestDelta, closestViewZ.sub(tapViewZ).abs()))
           }
           edgeUnmatched.assign(
@@ -1251,7 +1288,7 @@ class TAAUNode extends Node {
 
       currentWeight.assign(hasValidHistory.select(currentWeight.saturate(), 1))
 
-      const output = flickerReduction(currentColor, lockedHistoryColor, currentWeight)
+      const output = blend(currentColor, lockedHistoryColor, currentWeight)
 
       colorOutput.assign(output)
       auxOutput.assign(auxValue(lockLuma, accum, lock))

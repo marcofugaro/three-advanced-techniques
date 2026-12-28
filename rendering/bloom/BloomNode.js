@@ -8,6 +8,8 @@
 //    (sigma_total² = Σ sigma_i²), so each mip reaches the Unreal Bloom's cumulative blur while touching far fewer
 //    pixels
 //  - the composite keeps its own half-res pass, so the consumer reads one texture instead of five
+//  - the 8 run as dispatches in one compute pass (see utils/TexturePass.js), so what they cost is their pixels. The first
+//    is drawn as a quad with a custom highPassFn, which can then read uv(), screen coordinates and derivatives
 //
 // The mips live one octave below the Unreal Bloom's (1/8..1/64 instead of 1/4..1/32): their content is >= 1.7
 // sigma-texels smooth at storage res, which the composite's bilinear upsample reconstructs cleanly.
@@ -21,11 +23,8 @@
 
 import {
   HalfFloatType,
-  NodeMaterial,
   NodeUpdateType,
-  QuadMesh,
   RenderTarget,
-  RendererUtils,
   Node,
   Vector2,
   Vector3,
@@ -42,16 +41,13 @@ import {
   texture,
   uniform,
   uniformArray,
-  uv,
   vec2,
   vec3,
   vec4,
 } from 'three/tsl'
-import { compileQuad } from '../../utils/compileQuad.js'
+import { TexturePass, compilePasses, runPasses, withoutPass } from '../../utils/TexturePass.js'
 
-const _quadMesh = new QuadMesh()
 const _size = new Vector2()
-let _rendererState
 
 // The Unreal Bloom's per-mip kernel radii; sigma = K/3 texels, at scales 1/2..1/32.
 const UNREAL_KERNEL_SIZES = [6, 10, 14, 18, 22]
@@ -176,21 +172,18 @@ class BloomNode extends Node {
   #builtHighPassFn = null
   #builtInputNode = null
   #sharedContext = null
-  #pending = new Set() // materials built since the last frame or compile
   #compiling = null
   #disposed = false
 
   #renderTargetH0
   #mipRenderTargets = [] // the 5 composite inputs (index 0 = mip0's vertical target)
   #renderTargetComposite
-  #hops = [] // { renderTarget, scale, taps1D, gain, sourceTexture, invSize, material }
+  #hops = [] // { renderTarget, scale, taps1D, gain, sourceTexture, invSize }
   #invSizeMip0 = uniform(new Vector2())
   #textureH0
   #mipTextures = []
   #textureOutput
-  #materialH0 = null
-  #materialV0 = null
-  #materialComposite = null
+  #passes = [] // in order: mip0's two, the hops and the composite
 
   /**
    * @param {TextureNode} inputNode - A texture node, such as a pass output.
@@ -239,7 +232,6 @@ class BloomNode extends Node {
           gain: isLast ? unrealKernelSum(kernelSize) ** 2 : 1,
           sourceTexture: texture(sourceRenderTarget.texture),
           invSize: uniform(new Vector2()),
-          material: null,
         })
       })
     })
@@ -301,81 +293,47 @@ class BloomNode extends Node {
     }
   }
 
-  /**
-   * Compiles the node's passes ahead of their first frame. Await it before rendering: each pass's target stays bound
-   * while it compiles. Optional.
-   */
+  /** Compiles the node's passes ahead of their first frame. Await it before rendering. Optional. */
   async compileAsync(renderer) {
     if (this.#disposed) return
     if (renderer.initialized !== true) await renderer.init()
     if (this.#disposed) return
     // build first, as the first frame would; a compile in flight holds the rebuild until it settles
     if (this.#compiling === null && this.#needsBuild()) this.#build()
-    const passes = this.#passes().filter(({ material }) => this.#pending.has(material))
-    if (passes.length === 0) {
-      if (this.#compiling === null) return
+    if (this.#compiling !== null) {
       // another call compiles them: wait for it, then for what changed meanwhile
       await Promise.allSettled([this.#compiling])
       return this.compileAsync(renderer)
     }
-    for (const { material } of passes) this.#pending.delete(material)
-    const run = this.#compilePasses(renderer, passes)
-    const all = this.#compiling ? Promise.allSettled([this.#compiling, run]) : run
-    this.#compiling = all
+    if (this.#passes.every((pass) => pass.ready)) return
+    const size = renderer.getDrawingBufferSize(_size)
+    this.setSize(size.width, size.height)
+    this.#compiling = compilePasses(renderer, this.#passes)
     try {
-      await run
+      await this.#compiling
     } finally {
-      if (this.#compiling === all) this.#compiling = null
+      this.#compiling = null
     }
-    // an option changed while it ran: compile the rebuilt passes too
-    if (!this.#disposed && this.#needsBuild()) {
-      await Promise.allSettled([all])
-      await this.compileAsync(renderer)
-    }
+    // an option changed while it ran: compile the rebuilt pass too
+    return this.compileAsync(renderer)
   }
 
   updateBefore(frame) {
     // drawing a pass while it compiles would compile it again, synchronously
     if (this.#compiling !== null || this.#disposed) return
     const { renderer } = frame
-
-    _rendererState = RendererUtils.resetRendererState(renderer, _rendererState)
-
     const size = renderer.getDrawingBufferSize(_size)
     this.setSize(size.width, size.height)
-
     if (this.#needsBuild()) this.#build()
-
-    renderer.setRenderTarget(this.#renderTargetH0)
-    _quadMesh.material = this.#materialH0
-    _quadMesh.name = 'Bloom [ High Pass + Blur Horizontal ]'
-    _quadMesh.render(renderer)
-
-    renderer.setRenderTarget(this.#mipRenderTargets[0])
-    _quadMesh.material = this.#materialV0
-    _quadMesh.name = 'Bloom [ Blur Vertical ]'
-    _quadMesh.render(renderer)
-
-    for (const hop of this.#hops) {
-      renderer.setRenderTarget(hop.renderTarget)
-      _quadMesh.material = hop.material
-      _quadMesh.name = `Bloom [ ${hop.renderTarget.texture.name} ]`
-      _quadMesh.render(renderer)
-    }
-
-    renderer.setRenderTarget(this.#renderTargetComposite)
-    _quadMesh.material = this.#materialComposite
-    _quadMesh.name = 'Bloom [ Composite ]'
-    _quadMesh.render(renderer)
-
-    RendererUtils.restoreRendererState(renderer, _rendererState)
-    this.#pending.clear()
+    runPasses(renderer, this.#passes)
   }
 
   setup(builder) {
     this.#sharedContext = builder.getSharedContext()
     // every consumer sets it up: keep what is built, and leave a rebuild to the frame while a compile runs
-    if (this.#materialV0 === null || (this.#compiling === null && this.#needsBuild())) this.#build()
+    if (this.#passes.length === 0 || (this.#compiling === null && this.#needsBuild())) this.#build()
+    // the input's pass renders before the blurs
+    builder.getNodeProperties(this).inputNode = this.inputNode
     return this.#textureOutput
   }
 
@@ -383,20 +341,10 @@ class BloomNode extends Node {
 
   #needsBuild() {
     return (
-      this.#materialV0 === null ||
+      this.#passes.length === 0 ||
       this.#builtHighPassFn !== this.#highPassFn ||
       this.#builtInputNode !== this.inputNode
     )
-  }
-
-  // Every pass the frame renders, in order, with its target.
-  #passes() {
-    return [
-      { material: this.#materialH0, target: this.#renderTargetH0 },
-      { material: this.#materialV0, target: this.#mipRenderTargets[0] },
-      ...this.#hops.map((hop) => ({ material: hop.material, target: hop.renderTarget })),
-      { material: this.#materialComposite, target: this.#renderTargetComposite },
-    ]
   }
 
   // The high pass whenever its function or input changed; the other passes once.
@@ -406,116 +354,96 @@ class BloomNode extends Node {
         'BloomNode: inputNode must be a texture node (a pass output) — the high pass samples it at offset UVs.',
       )
     }
-    if (this.#builtHighPassFn !== this.#highPassFn || this.#builtInputNode !== this.inputNode) this.#buildHighPass()
-    if (this.#materialV0 === null) this.#buildBlurs()
+    if (this.#passes.length === 0) {
+      this.#passes = [this.#highPass(), ...this.#blurs()]
+    } else {
+      this.#passes[0].dispose()
+      this.#passes[0] = this.#highPass()
+    }
+    this.#builtHighPassFn = this.#highPassFn
+    this.#builtInputNode = this.inputNode
   }
 
-  // Every pass in the state the frame renders it in, for its target; resolves once they all exist.
-  #compilePasses(renderer, passes) {
-    const size = renderer.getDrawingBufferSize(_size)
-    this.setSize(size.width, size.height)
-    return Promise.all(passes.map(({ material, target }) => compileQuad(renderer, _quadMesh, material, target)))
+  #pass(name, target, shade, quad = false) {
+    return new TexturePass({ name: `Bloom.${name}`, target, shade, quad, context: this.#sharedContext })
   }
 
-  #buildBlurs() {
-    const sharedContext = this.#sharedContext ?? {}
+  #blurs() {
     const mip0Sigma = UNREAL_KERNEL_SIZES[0] / 3
     const mip0Taps = signedTaps(gaussianTaps(mip0Sigma, UNREAL_KERNEL_SIZES[0]))
     // The Unreal Bloom's unnormalized coefficient scale, kept for exact mip0 brightness.
     const mip0Scale = 0.39894 / mip0Sigma
 
     // Mip0 vertical blur: the Unreal Bloom's kernel
-    const blurV = Fn(() => {
-      const uvNode = uv()
+    const blurV = ({ uv }) => {
       const sum = vec3(0).toVar()
       for (const { offset, weight } of mip0Taps) {
-        const sampleUv = uvNode.add(vec2(0, offset).mul(this.#invSizeMip0))
+        const sampleUv = uv.add(vec2(0, offset).mul(this.#invSizeMip0))
         sum.addAssign(this.#textureH0.sample(sampleUv).rgb.mul(weight * mip0Scale))
       }
       return vec4(sum, 1)
-    })
-
-    this.#materialV0 = this.#materialV0 || new NodeMaterial()
-    this.#materialV0.fragmentNode = blurV().context(sharedContext)
-    this.#materialV0.name = 'Bloom_blurV'
-    this.#materialV0.needsUpdate = true
+    }
 
     // Downsample hops: one pass each, a normalized 2D kernel as the outer
     // product of the merged 1D taps
-    for (const hop of this.#hops) {
+    const hops = this.#hops.map((hop) => {
       const taps = signedTaps(hop.taps1D)
       const total1D = taps.reduce((sum, tap) => sum + tap.weight, 0)
       const norm = hop.gain / total1D ** 2
 
-      const downsampleBlur = Fn(() => {
-        const uvNode = uv()
+      return this.#pass(hop.renderTarget.texture.name.split('.')[1], hop.renderTarget, ({ uv }) => {
         const sum = vec3(0).toVar()
         for (const tapX of taps) {
           for (const tapY of taps) {
-            const sampleUv = uvNode.add(vec2(tapX.offset, tapY.offset).mul(hop.invSize))
+            const sampleUv = uv.add(vec2(tapX.offset, tapY.offset).mul(hop.invSize))
             sum.addAssign(hop.sourceTexture.sample(sampleUv).rgb.mul(tapX.weight * tapY.weight * norm))
           }
         }
         return vec4(sum, 1)
       })
-
-      hop.material = hop.material || new NodeMaterial()
-      hop.material.fragmentNode = downsampleBlur().context(sharedContext)
-      hop.material.name = `Bloom_${hop.renderTarget.texture.name.split('.')[1]}`
-      hop.material.needsUpdate = true
-    }
+    })
 
     // Composite at mip0 res, like the Unreal Bloom: the consumer reads one texture
     const bloomTintColors = uniformArray(this.bloomTintColors)
 
-    const composite = Fn(() => {
+    const composite = ({ uv }) => {
       const terms = this.#mipTextures.map((mipTexture, i) => {
         const factor = mix(float(MIP_FACTORS[i]), float(1.2 - MIP_FACTORS[i]), this.radius)
-        return factor.mul(vec4(bloomTintColors.element(i), 1)).mul(mipTexture)
+        return factor.mul(vec4(bloomTintColors.element(i), 1)).mul(mipTexture.sample(uv))
       })
       return add(...terms).mul(this.strength)
-    })
+    }
 
-    this.#materialComposite = this.#materialComposite || new NodeMaterial()
-    this.#materialComposite.fragmentNode = composite().context(sharedContext)
-    this.#materialComposite.name = 'Bloom_composite'
-    this.#materialComposite.needsUpdate = true
-
-    this.#pending.add(this.#materialV0)
-    for (const hop of this.#hops) this.#pending.add(hop.material)
-    this.#pending.add(this.#materialComposite)
+    return [
+      this.#pass('blurV', this.#mipRenderTargets[0], blurV),
+      ...hops,
+      this.#pass('composite', this.#renderTargetComposite, composite),
+    ]
   }
 
   // Mip0 horizontal blur with the high pass fused into every tap. The taps stay unmerged on half-res texel centres,
   // where the bilinear fetch of the input equals the Unreal Bloom's bright-pass value (merging needs thresholded data).
-  #buildHighPass() {
-    this.#builtHighPassFn = this.#highPassFn
-    this.#builtInputNode = this.inputNode
+  #highPass() {
+    const input = withoutPass(this.inputNode)
     const mip0Sigma = UNREAL_KERNEL_SIZES[0] / 3
     // The Unreal Bloom's unnormalized coefficient scale, kept for exact mip0 brightness.
     const mip0Scale = 0.39894 / mip0Sigma
 
-    const highPassBlurH = Fn(() => {
-      const uvNode = uv()
+    const blurH = ({ uv }) => {
       const sum = vec3(0).toVar()
       for (let i = 1 - UNREAL_KERNEL_SIZES[0]; i < UNREAL_KERNEL_SIZES[0]; i++) {
         const weight = Math.exp((-0.5 * i * i) / (mip0Sigma * mip0Sigma))
-        const sampleUv = uvNode.add(vec2(i, 0).mul(this.#invSizeMip0))
+        const sampleUv = uv.add(vec2(i, 0).mul(this.#invSizeMip0))
         const bright = this.#highPassFn({
-          input: this.inputNode.sample(sampleUv),
+          input: input.sample(sampleUv),
           threshold: this.threshold,
           smoothWidth: this.smoothWidth,
         })
         sum.addAssign(bright.rgb.mul(weight * mip0Scale))
       }
       return vec4(sum, 1)
-    })
-
-    this.#materialH0 = this.#materialH0 || new NodeMaterial()
-    this.#materialH0.fragmentNode = highPassBlurH().context(this.#sharedContext ?? {})
-    this.#materialH0.name = 'Bloom_highPassBlurH'
-    this.#materialH0.needsUpdate = true
-    this.#pending.add(this.#materialH0)
+    }
+    return this.#pass('highPassBlurH', this.#renderTargetH0, blurH, this.#highPassFn !== luminosityHighPass)
   }
 
   dispose() {
@@ -528,13 +456,8 @@ class BloomNode extends Node {
       this.#mipRenderTargets[0].dispose()
       this.#renderTargetComposite.dispose()
 
-      if (this.#materialH0 !== null) this.#materialH0.dispose()
-      if (this.#materialV0 !== null) this.#materialV0.dispose()
-      if (this.#materialComposite !== null) this.#materialComposite.dispose()
-      for (const hop of this.#hops) {
-        hop.renderTarget.dispose()
-        if (hop.material !== null) hop.material.dispose()
-      }
+      for (const { renderTarget } of this.#hops) renderTarget.dispose()
+      for (const pass of this.#passes) pass.dispose()
     }
     // a compile in flight would bind what is freed meanwhile
     if (this.#compiling !== null) this.#compiling.then(free, free)

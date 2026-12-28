@@ -5,10 +5,11 @@
  * [1, 3, 3, 1]/8 over a 4×4 footprint (4 bilinear taps per texel). Level 1 reads the colour; level L ≥ 2 reads level
  * L − 1. The levels ping-pong between two targets, so a pass never samples the texture it renders into and no level
  * needs a copy: A (half resolution) holds the odd levels at mip L − 1, B (quarter resolution) the even levels at mip
- * L − 2.
+ * L − 2. They run in one compute pass (see utils/TexturePass.js).
  *
  *   const pyramid = colorPyramid(scenePass.getTextureNode(), { levels: 5 }) // shared per (colour, levels)
  *   // in a consumer's updateBefore:   pyramid.update(renderer, frame)       // renders once per frame id
+ *   //   or, with passes of its own:   runPasses(renderer, [...pyramid.due(renderer, frame), ...passes])
  *   // in its shader:                  pyramid.sample(uv, lod)               // trilinear between integer levels
  *   await pyramid.compileAsync(renderer)                                     // optional: the levels' pipelines
  *   pyramid.release()                                                        // disposed with its last user
@@ -21,11 +22,8 @@ import {
   HalfFloatType,
   LinearFilter,
   LinearMipmapLinearFilter,
-  NodeMaterial,
   NodeUpdateType,
-  QuadMesh,
   RenderTarget,
-  RendererUtils,
   Node,
   TextureNode,
   Vector2,
@@ -42,18 +40,16 @@ import {
   select,
   texture,
   uniform,
-  uv,
   vec2,
   vec3,
   vec4,
 } from 'three/tsl'
-import { compileQuad } from '../../../utils/compileQuad.js'
+import { TexturePass, compilePasses, runPasses, withoutPass } from '../../../utils/TexturePass.js'
 
 const OPTIONS = ['levels', 'label']
 const MAX_LEVELS = 8
 const DEFAULT_LEVELS = 5
 
-const _quadMesh = new QuadMesh()
 const _size = new Vector2()
 // colour node → Map(levels → pyramid)
 const _shared = new WeakMap()
@@ -64,9 +60,8 @@ export class RawTextureNode extends TextureNode {
     return 'RawTextureNode'
   }
 
-  constructor(value, uvNode = null, levelNode = null, biasNode = null) {
-    super(value, uvNode, levelNode, biasNode)
-    this.setUpdateMatrix(false)
+  get updateMatrix() {
+    return false
   }
 }
 
@@ -88,24 +83,21 @@ export class ColorPyramidNode extends Node {
   #label
   #targets
   #textureNodes
-  #materials = []
-  #levelNames = []
+  #passes = [] // per level
   #texelOffsets = [] // per level: 0.75 source texels, in uv
   #mips = 0 // levels that fit the colour's size
   #lastFrameId = -1
   #users = 0
-  #rendererState = {}
   #width = 0
   #height = 0
   #compiling = null
-  #compiledMips = 0 // levels whose pipelines exist
   #disposed = false
 
   /**
    * @param {TextureNode} colorNode - The HDR colour to filter.
    * @param {object} [options]
    * @param {number} [options.levels=5] - Pyramid levels (0–8); 0 keeps only the colour.
-   * @param {string} [options.label='ColorPyramid'] - Prefix of the targets' and materials' names.
+   * @param {string} [options.label='ColorPyramid'] - Prefix of the targets' and passes' names.
    */
   constructor(colorNode, { levels = DEFAULT_LEVELS, label = 'ColorPyramid', ...rest } = {}) {
     super('vec4')
@@ -130,9 +122,8 @@ export class ColorPyramidNode extends Node {
     })
     this.#textureNodes = this.#targets.map((target) => nodeObject(new RawTextureNode(target.texture)))
     for (let level = 1; level <= levels; level++) {
-      this.#levelNames.push(`${label}.Level${level}`)
       this.#texelOffsets.push(uniform(new Vector2()))
-      this.#materials.push(this.#levelMaterial(level))
+      this.#passes.push(this.#levelPass(level))
     }
   }
 
@@ -148,6 +139,11 @@ export class ColorPyramidNode extends Node {
   /** [A, B]: odd levels at mip L − 1 of A (half resolution), even levels at mip L − 2 of B (quarter resolution). */
   get textures() {
     return this.#targets.map((target) => target.texture)
+  }
+
+  /** Whether the levels the next update renders are compiled or were rendered before. */
+  get ready() {
+    return this.#mips > 0 && this.#passes.slice(0, this.#mips).every((pass) => pass.ready)
   }
 
   /** Sizes the pyramid for a colour of `width` × `height`. */
@@ -179,24 +175,18 @@ export class ColorPyramidNode extends Node {
     }
   }
 
-  /**
-   * Renders the levels unless they were rendered this frame. `stateSaved`: the caller has already saved and reset the
-   * renderer's state, and restores it.
-   */
-  update(renderer, frame, { stateSaved = false } = {}) {
-    // drawing a level being compiled would compile it synchronously
-    if (this.#levels === 0 || this.#compiling !== null || frame.frameId === this.#lastFrameId) return
+  /** Renders the levels unless they were rendered this frame. */
+  update(renderer, frame) {
+    runPasses(renderer, this.due(renderer, frame))
+  }
+
+  /** The passes of the levels, to run once the colour has rendered: none if this frame has them already. */
+  due(renderer, frame) {
+    // running a level being compiled would compile it synchronously
+    if (this.#levels === 0 || this.#compiling !== null || frame.frameId === this.#lastFrameId) return []
     this.#lastFrameId = frame.frameId
     this.#syncSize(renderer)
-    if (!stateSaved) this.#rendererState = RendererUtils.resetRendererState(renderer, this.#rendererState)
-    for (let level = 1; level <= this.#mips; level++) {
-      _quadMesh.material = this.#materials[level - 1]
-      _quadMesh.name = this.#levelNames[level - 1]
-      renderer.setRenderTarget(...this.#levelTarget(level))
-      _quadMesh.render(renderer)
-    }
-    this.#compiledMips = Math.max(this.#compiledMips, this.#mips)
-    if (!stateSaved) RendererUtils.restoreRendererState(renderer, this.#rendererState)
+    return this.#passes.slice(0, this.#mips)
   }
 
   /**
@@ -209,25 +199,13 @@ export class ColorPyramidNode extends Node {
     while (this.#compiling !== null) await this.#compiling
     if (this.#disposed) return
     this.#syncSize(renderer)
-    const from = this.#compiledMips + 1
-    const to = this.#mips
-    if (from > to) return
-    const jobs = []
-    for (let level = from; level <= to; level++) {
-      const [target, , mip] = this.#levelTarget(level)
-      jobs.push(compileQuad(renderer, _quadMesh, this.#materials[level - 1], target, mip))
-    }
-    const run = Promise.allSettled(jobs)
-    this.#compiling = run
-    let results
+    const run = compilePasses(renderer, this.#passes.slice(0, this.#mips))
+    this.#compiling = run.catch(() => {})
     try {
-      results = await run
+      await run
     } finally {
       this.#compiling = null
     }
-    const failed = results.find((result) => result.status === 'rejected')
-    if (failed) throw failed.reason
-    this.#compiledMips = Math.max(this.#compiledMips, to)
   }
 
   updateBefore(frame) {
@@ -275,7 +253,9 @@ export class ColorPyramidNode extends Node {
     if (this.#users === 0) this.dispose()
   }
 
-  setup() {
+  setup(builder) {
+    // the colour's pass renders before the levels
+    builder.getNodeProperties(this).colorNode = this.colorNode
     return vec4(this.sample(screenUV, this.lodNode), 1)
   }
 
@@ -287,7 +267,7 @@ export class ColorPyramidNode extends Node {
     if (byLevels?.get(this.#levels) === this) byLevels.delete(this.#levels)
     const free = () => {
       for (const target of this.#targets) target.dispose()
-      for (const material of this.#materials) material.dispose()
+      for (const pass of this.#passes) pass.dispose()
     }
     // a compile in flight still allocates the targets and builds the materials
     if (this.#compiling !== null) this.#compiling.then(free)
@@ -305,23 +285,22 @@ export class ColorPyramidNode extends Node {
     }
   }
 
-  // [target, cube face, mip] level L renders into: odd levels into A at mip L − 1, even ones into B at mip L − 2.
-  #levelTarget(level) {
+  // Level L goes into A at mip L − 1 (odd levels) or into B at mip L − 2 (even ones).
+  #levelPass(level) {
     const odd = level % 2 === 1
-    return [this.#targets[odd ? 0 : 1], 0, odd ? level - 1 : level - 2]
-  }
-
-  #levelMaterial(level) {
-    const material = new NodeMaterial()
-    material.name = this.#levelNames[level - 1]
     // level L − 1: the colour, or A at mip L − 2 (odd L − 1), or B at mip L − 3 (even L − 1)
-    const source = level === 1 ? texture(this.colorNode) : this.#textureNodes[level % 2]
-    const mip = level === 1 ? 0 : level % 2 === 0 ? level - 2 : level - 3
-    const p = uv()
+    const source = level === 1 ? withoutPass(this.colorNode) : this.#textureNodes[level % 2]
+    const mip = level === 1 ? 0 : odd ? level - 3 : level - 2
     const offset = this.#texelOffsets[level - 1]
-    const tap = (dx, dy) => texture(source, p.add(offset.mul(vec2(dx, dy))), float(mip)).rgb
-    material.fragmentNode = vec4(tap(-1, -1).add(tap(1, -1)).add(tap(-1, 1)).add(tap(1, 1)).mul(0.25), 1)
-    return material
+    return new TexturePass({
+      name: `${this.#label}.Level${level}`,
+      target: this.#targets[odd ? 0 : 1],
+      mip: odd ? level - 1 : level - 2,
+      shade: ({ uv }) => {
+        const tap = (dx, dy) => texture(source, uv.add(offset.mul(vec2(dx, dy))), float(mip)).rgb
+        return vec4(tap(-1, -1).add(tap(1, -1)).add(tap(-1, 1)).add(tap(1, 1)).mul(0.25), 1)
+      },
+    })
   }
 }
 

@@ -47,14 +47,14 @@ renderer.setAnimationLoop(() => {
 })
 ```
 
-The column is an `Object3D`: move it onto the object's axis, and an object turning about that axis keeps the same probes. `irradianceContext` changes standard and physical materials lit by an environment (`envMap`, `envNode` or `scene.environment`) on the WebGPU backend. `IrradianceProbeColumnHelper` shows each probe as a sphere lit by it alone.
+The column is an `Object3D`: move it onto the object's axis, and an object turning about that axis keeps the same probes. `irradianceContext` changes opaque standard and physical materials lit by an environment (`envMap`, `envNode` or `scene.environment`) on the WebGPU backend. `IrradianceProbeColumnHelper` shows each probe as a sphere lit by it alone.
 
 ## Why it's fast
 
 Regenerating an environment means rendering the scene six times and prefiltering the result, which is a hitch when it lands in one frame. These spread it out and keep it on the GPU.
 
 - **No hitch.** A PMREM is 6 face renders and a prefilter pass per mip level; the job runs a few of them a frame into a back target.
-- **A prefilter in one pass.** three's prefilter renders each face of each mip level in a pass of its own, 36 at 256², with 256 GGX samples a texel on the sharp levels, and those passes cost more than the sampling. `SlicedPMREMGenerator` renders every level into one atlas in one pass, with 64 filtered importance samples a texel on level 1, doubling each level, and copies the atlas into the PMREM in one command buffer: 0.43 ms against 4.47 on a Mac mini, with an error against a 4096-sample reference a little above three's.
+- **A prefilter in one pass.** three's prefilter renders each face of each mip level in a pass of its own, 36 at 256², with 256 GGX samples a texel on the sharp levels, and those passes cost more than the sampling. `SlicedPMREMGenerator` renders every level into one atlas in one pass, with 64 filtered importance samples a texel on level 1, doubling each level, and copies the atlas into the PMREM in one command buffer: 0.43 ms against 4.47 on an M5 Pro, with an error against a 4096-sample reference a little above three's.
 - **No rebinding.** The finished PMREM is copied into the live texture level by level, so materials keep their texture and nothing recompiles.
 - **Projected on the GPU.** Compute passes reduce each probe's cube to its 9 coefficients, which stay in a storage buffer the fragments read: no readback, no frame of latency.
 - **Small captures.** 9 coefficients keep only the low frequencies, so a 64×64 cube per probe is plenty; the demo takes 128×128 so its thin neon tubes don't fall between texels.

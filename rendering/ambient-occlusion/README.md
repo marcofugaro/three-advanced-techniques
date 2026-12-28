@@ -17,7 +17,7 @@ import { xeGTAO } from 'three-advanced-techniques'
 
 const prePass = pass(scene, camera, { samples: 0 })
 prePass.transparent = false
-prePass.contextNode = context({ getAO: null }) // the prepass mustn't read the occlusion it feeds
+prePass.contextNode = context({ ao: null }) // the prepass mustn't read the occlusion it feeds
 
 const occlusion = xeGTAO(prePass.getTextureNode('depth'), camera, { radius: 0.5 }) // world units
 

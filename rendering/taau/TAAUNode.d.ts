@@ -93,7 +93,10 @@ export declare class TAAUNode extends Node<'vec4'> {
    * passes. Default null.
    */
   reactiveNode: TextureNode | null
-  /** 'ycocg' clips the history to the neighbourhood's YCoCg and RGB boxes, 'rgb' to the RGB one. Default 'ycocg'. */
+  /**
+   * 'ycocg' clips the history to the neighbourhood's YCoCg and RGB boxes, 'rgb' to the RGB one. Rebuilds the node's
+   * passes. Default 'ycocg'.
+   */
   clipColorSpace: TAAUClipColorSpace
   /**
    * Keeps the output in one texture across frames, for consumers that hold its `.value`. Rebuilds the targets and

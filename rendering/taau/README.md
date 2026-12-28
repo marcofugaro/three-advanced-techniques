@@ -39,6 +39,7 @@ Upscaling is limited by memory traffic: every pass reads its inputs and the prev
 - **Shared work.** What the output needs from each low-resolution pixel is worked out once and shared by the output pixels over it, four at a 2× upscale.
 - **Fewer reads.** The reconstruction takes 4 filtered reads instead of 9.
 - **No copies.** The output alternates between two history textures, so nothing is copied into a third.
+- **Less math.** Values every pixel would work out again are computed once per frame, and slow operations like divisions are swapped for cheaper ones that give the same picture.
 - **Small textures.** Its per-pixel bookkeeping is packed into compact formats.
 
 ## What it improves

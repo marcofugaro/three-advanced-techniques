@@ -82,6 +82,7 @@ The wrap is a few instructions on the light the material already shades, with no
 Soft shadows from an area light usually take many rays per pixel, or many shadow maps. This one takes a few per pixel per frame, and only where they can hit something.
 
 - **Rays only near objects.** A pixel traces only toward the objects that could shade it.
+- **Still objects are drawn once.** Walls and furniture get a shadow map of their own, redrawn only when one of them or the light moves. What does move gets a second, smaller map fitted tightly around it. Objects change map by themselves as they start or stop moving.
 - **Empty space is skipped.** A ray jumps over whole blocks of the shadow map where it can't hit anything.
 - **Few rays, many frames.** Each pixel traces 4 rays a frame and averages them over up to 16 frames.
 - **Half resolution.** The shadow is computed at half the screen's resolution and sharpened back along object edges.

@@ -90,7 +90,8 @@ import { film } from 'three/addons/tsl/display/FilmNode.js'
 import { chromaticAberration } from 'three/addons/tsl/display/ChromaticAberrationNode.js'
 import Stats from 'stats-gl'
 import { TAAUNode, syncUnjitteredProjection, taau } from '../rendering/taau/TAAUNode.js'
-import { ssr, ssrEnvironmentSpecular, ssrGBuffer } from '../rendering/screen-space-reflections/SSRNode.js'
+import { ssrGBuffer } from '../rendering/screen-space-reflections/SSRNode.js'
+import { reflectionTrace } from '../rendering/screen-space-reflections/utils/ReflectionTraceNode.js'
 import { octEncode } from '../rendering/screen-space-reflections/utils/newtonRayTrace.js'
 import { xeGTAO } from '../rendering/ambient-occlusion/XeGTAONode.js'
 import { motionBlur } from '../rendering/motion-blur/MotionBlurNode.js'
@@ -104,6 +105,7 @@ import {
 import { BodyField, BodyFieldHelper } from './utils/BodyField.js'
 import { FieldAttractor } from './utils/FieldAttractor.js'
 import { GPUTierDetector } from '../utils/GPUTierDetector.js'
+import { StatsGPUTimer } from '../utils/StatsGPUTimer.js'
 
 // Worm Monster: a man made of about 110 simulated worms (WormSimulation) crawls in across a restroom floor, heaves up
 // into a body from the feet up, and walks at the player, who holds a baseball bat. A FieldAttractor pulls each worm
@@ -7834,22 +7836,23 @@ for (const [key, text] of new URLSearchParams(location.search)) {
 // quality, set by hand or in the URL. Medium, a desktop's, steps the worms fewer times a frame and renders the scene at
 // 1 px per CSS px, which TAAU upscales to the output's 2 on a Retina display. Low, a mobile device's, also drops what
 // costs a pass, a shadow map or a dispatch apiece: the reflections, the lamps' and the overhead light's shadows, the
-// bloom, the wet trails; keeps the AO at a quarter of the scene's resolution (its prepass still redraws the scene); caps
-// the output at 1.5 px per CSS px; and lays fewer worms of fewer particles. At fewer substeps the bat's collider grows
-// to cover its sweep, and the struck worms fly free of the solver's bound (strictHits).
+// bloom, the motion blur, the wet trails; keeps the AO at a quarter of the scene's resolution (its prepass still redraws
+// the scene); lays fewer worms of fewer particles; and steps at most a 60 Hz frame's time, as a slow frame that caught
+// up would slow the next. At fewer substeps the bat's collider grows to cover its sweep, and the struck worms fly free
+// of the solver's bound (strictHits).
 const TIER_NAMES = ['Low', 'Medium', 'High']
 const TIERS = {
   Low: {
-    numSubsteps: 3,
+    numSubsteps: 2,
+    maxDeltaTime: 1 / 55,
     bendingIterations: 2,
-    batColliderRadius: 0.08,
+    batColliderRadius: 0.1,
     strictHits: false,
     bodyOcclusionSamples: 1,
     wetTrails: false,
     particles: 12,
     wormCount: 100,
     renderPixelRatio: 1,
-    maxPixelRatio: 1.5,
     lampWormShadows: false,
     lampShadows: false,
     aoResolution: 0.25,
@@ -7857,6 +7860,7 @@ const TIERS = {
     shadows: false,
     shadowMapSize: 1024,
     bloom: false,
+    motionBlur: false,
   },
   Medium: {
     numSubsteps: 4,
@@ -8137,7 +8141,8 @@ const found = await detector.detect(renderer)
 // Phones, tablets and mobile GPUs start without the debug view: its GPU timestamp queries cost a mobile GPU several ms
 // a frame.
 if (found.mobile && !urlKeys.includes('debug')) params.debug = false
-applyTier(params.tier === 'Auto' ? found.tier : params.tier)
+const loadTier = params.tier === 'Auto' ? found.tier : params.tier
+applyTier(loadTier)
 renderer.setPixelRatio(Math.min(window.devicePixelRatio, params.maxPixelRatio))
 {
   const tier = params.tier === 'Auto' ? found.tier : `${params.tier}, fixed; detected ${found.tier}`
@@ -8157,6 +8162,7 @@ const stats = new Stats({ trackGPU: canTime, trackCPT: canTime, samplesLog: 3600
 stats.averageFps.logs.push(60)
 document.body.appendChild(stats.dom)
 stats.init(renderer)
+const gpuTimer = new StatsGPUTimer(renderer)
 
 const scene = new THREE.Scene()
 scene.background = new THREE.Color(params.fogColor)
@@ -8238,7 +8244,38 @@ camera.add(flashlight, flashlight.target)
 // The room, lit by its lamps, the hemisphere and the flashlight; the worms by the overhead light, not the lamps.
 const RESTROOM_URL = './models/restroom.glb'
 loading.begin('restroom')
-const restroomModel = (await loader.loadAsync(RESTROOM_URL, loading.progress(RESTROOM_URL))).scene
+// Low draws the porcelain and the bat in fewer triangles, their outlines within SIMPLIFY_ERROR of the mesh's size.
+const SIMPLIFY_ERROR = 0.001
+const SIMPLIFY_ABOVE = 10000 // triangles
+const [{ scene: restroomModel }, simplifier] = await Promise.all([
+  loader.loadAsync(RESTROOM_URL, loading.progress(RESTROOM_URL)),
+  loadTier === 'Low' ? import('meshoptimizer/simplifier').then(({ MeshoptSimplifier: s }) => s.ready.then(() => s)) : null,
+])
+// Keeps a geometry's vertices and gives it fewer triangles, larger where it is flat and evenly shaded.
+function simplify(geometry) {
+  const { position, normal } = geometry.attributes
+  if (!simplifier || !geometry.index || geometry.index.count < 3 * SIMPLIFY_ABOVE) return
+  const flat = (attribute) => {
+    const values = new Float32Array(3 * attribute.count)
+    for (let i = 0; i < attribute.count; i++) {
+      values.set([attribute.getX(i), attribute.getY(i), attribute.getZ(i)], 3 * i)
+    }
+    return values
+  }
+  const [index] = simplifier.simplifyWithAttributes(
+    new Uint32Array(geometry.index.array),
+    flat(position),
+    3,
+    flat(normal),
+    3,
+    [0.5, 0.5, 0.5],
+    null,
+    0,
+    SIMPLIFY_ERROR,
+  )
+  geometry.setIndex(new THREE.BufferAttribute(index, 1))
+}
+restroomModel.traverse((object) => object.isMesh && simplify(object.geometry))
 const roomLights = [flashlight, hemisphere]
 let restroom = new Restroom(restroomModel, params, { lights: roomLights })
 scene.add(restroom)
@@ -8346,8 +8383,8 @@ const baseLow = uBaseDarken.mul(smoothstep(uBaseDarkenStart, uBaseDarkenHeight, 
 const baseShine = float(1).sub(baseLow.mul(uBaseShine))
 // Each worm's value, ± wormValueJitter.
 const valueJitter = float(1).add(hash(instanceIndex.add(7919)).sub(0.5).mul(2).mul(uValueJitter))
-// The scene pass's AO (its getAO context; none in the prepass), or 1.
-const occlusionOf = (builder) => builder.context.getAO?.(null, builder) ?? float(1)
+// The scene pass's AO (its ao context; none in the prepass), or 1.
+const occlusionOf = (builder) => builder.context.ao ?? float(1)
 
 const uOcclusionDensity = uniform(0).onFrameUpdate(() => params.bodyOcclusionDensity)
 const uOcclusionReach = uniform(0).onFrameUpdate(() => params.bodyOcclusionReach)
@@ -10835,12 +10872,9 @@ async function build() {
   } finally {
     building = false
   }
-  // A head start, simulated without drawing; the timestamp queries read now and then, or their pool fills.
+  // A head start, simulated without drawing
   const steps = Math.round(params.warmup * 60)
-  for (let i = 0; i < steps; i++) {
-    simulate(1 / 60)
-    if (renderer.backend.trackTimestamp && i % 8 === 7) renderer.resolveTimestampsAsync('compute')
-  }
+  for (let i = 0; i < steps; i++) simulate(1 / 60)
 }
 
 function rebuild() {
@@ -11127,11 +11161,11 @@ const prePass = new PrePassNode(THREE.PassNode.COLOR, scene, camera, { samples: 
 prePass.name = 'prepass'
 prePass.unlitMaterials = plainMaterialsOf(restroom)
 prePass.transparent = false
-prePass.contextNode = context({ getAO: null })
+prePass.contextNode = context({ ao: null })
 prePass.setMRT(mrt({ output: packNormalToRGB(normalViewGeometry) }))
 prePass.getTexture('output').type = THREE.UnsignedByteType
 const prePassNormal = sample((uv) => unpackRGBToNormal(prePass.getTextureNode().sample(uv)))
-// No velocity node: the scene pass writes the velocity after this node runs, inside it.
+// No velocity node: the scene pass writes the velocity after this node runs.
 const occlusion = xeGTAO(prePass.getTextureNode('depth'), camera, { normalNode: prePassNormal })
 occlusion.radius.onFrameUpdate(() => params.aoRadius)
 occlusion.intensity.onFrameUpdate(() => params.aoIntensity)
@@ -11145,10 +11179,11 @@ function setAO() {
   const contextNode = params.ao ? aoContext : null
   if (scenePass.contextNode === contextNode) return
   scenePass.contextNode = contextNode
-  scenePass.needsUpdate = true
+  // every material rebuilds: the effects' own keep rendering the passes they were built with
+  renderer.contextNode.needsUpdate = true
 }
 
-// Screen-space reflections in the wet trails' puddles (SSRNode). Only the puddles write a Fresnel weight, × the
+// Screen-space reflections in the wet trails' puddles (SSRNode's trace). Only the puddles write a Fresnel weight, × the
 // wet mask, and a rippled water normal to the G-buffer; the composite swaps the environment's reflection there (the
 // baked, empty room) for what the rays meet on screen, before TAAU.
 const uRipple = uniform(0).onFrameUpdate(() => params.ssrRipple)
@@ -11180,7 +11215,9 @@ function syncPuddles() {
   }
 }
 const newSSR = () =>
-  params.ssr ? ssr(sceneColor, scenePass, { label: 'PuddleSSR', resolutionScale: params.ssrResolution }) : null
+  params.ssr
+    ? reflectionTrace(sceneColor, scenePass, { label: 'PuddleSSR', resolutionScale: params.ssrResolution })
+    : null
 function syncSSR() {
   if (!ssrNode) return
   ssrNode.maxDistance = params.ssrMaxDistance
@@ -11190,12 +11227,12 @@ function syncSSR() {
   ssrNode.edgeFade = params.ssrEdgeFade
   ssrNode.roughnessCutoff = params.ssrRoughnessCutoff
 }
-// The scene's colour with the puddles' reflections, at the scene pass's resolution: scene + c·(k·F·L_ssr − F·L_env),
-// which at k = 1 is the node's own composite. scene.environment is read here: a new one rebuilds it.
+// The scene's colour with the puddles' reflections, at the scene pass's resolution: scene + c·(k·F·L_ssr − F·L_env):
+// at k = 1, the reflections in place of the environment's. scene.environment is read here: a new one rebuilds it.
 function newLit() {
   if (!ssrNode) return sceneColor
   const specular = scenePass.getTextureNode('ssrSpecular')
-  const environment = ssrEnvironmentSpecular(ssrNode, scene.environment, {
+  const environment = ssrNode.getEnvironmentSpecularNode(scene.environment, {
     environmentIntensity: () => scene.environmentIntensity,
     environmentRotation: scene.environmentRotation,
   })
@@ -11779,6 +11816,7 @@ const spray = new SlimeSpray({ count: 1500, color: params.sprayColor })
 drawBeforeBat(spray.stains) // stuck to the walls; the drops in flight draw after the bat
 scene.add(spray)
 const viewModel = new BatViewModel()
+simplify(viewModel.bat.mesh.geometry)
 camera.add(viewModel)
 const bat = new BatSwing(viewModel)
 
@@ -12054,7 +12092,7 @@ renderer.setAnimationLoop((time) => {
   timer.update(time)
   // the frame's compute and render alike: Start and the loading screen's hiding come between frames
   const recording = statsRecording()
-  renderer.backend.trackTimestamp = canTime && recording
+  gpuTimer.enabled = canTime && recording
   // Two clocks: the player walks, turns and fades in real time; the world (the figure, the worms, the bat, the spray,
   // the doors) steps at most maxDeltaTime a frame, so a slow frame slows it rather than adding substeps.
   // The bat stays on the world's clock: batColliderRadius holds its sweep per substep.
@@ -12313,10 +12351,7 @@ renderer.setAnimationLoop((time) => {
   loading.update(figure !== null && !building)
 
   if (recording) stats.update()
-  if (renderer.backend.trackTimestamp) {
-    renderer.resolveTimestampsAsync('render')
-    renderer.resolveTimestampsAsync('compute')
-  }
+  if (gpuTimer.enabled) gpuTimer.update()
   // Auto's tier from the frame times, last, after the frame's submits: while the scene runs, not still, building,
   // behind the loading screen or swallowed; restarted each time it runs again.
   const governing =

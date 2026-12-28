@@ -46,10 +46,10 @@
     <script type="importmap">
       {
         "imports": {
-          "three": "https://cdn.jsdelivr.net/npm/three@0.187.0/build/three.webgpu.js",
-          "three/webgpu": "https://cdn.jsdelivr.net/npm/three@0.187.0/build/three.webgpu.js",
-          "three/tsl": "https://cdn.jsdelivr.net/npm/three@0.187.0/build/three.tsl.js",
-          "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.187.0/examples/jsm/",
+          "three": "https://cdn.jsdelivr.net/npm/three@0.188.0/build/three.webgpu.js",
+          "three/webgpu": "https://cdn.jsdelivr.net/npm/three@0.188.0/build/three.webgpu.js",
+          "three/tsl": "https://cdn.jsdelivr.net/npm/three@0.188.0/build/three.tsl.js",
+          "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.188.0/examples/jsm/",
           "three-mesh-bvh": "https://cdn.jsdelivr.net/npm/three-mesh-bvh@0.9.15/build/index.module.js",
           "lil-gui": "https://cdn.jsdelivr.net/npm/lil-gui@0.21.0/dist/lil-gui.esm.js",
           "stats-gl": "https://cdn.jsdelivr.net/npm/stats-gl@4.2.3/+esm"
@@ -110,6 +110,7 @@
       import { ContactOcclusion } from './ContactOcclusion.js'
       import { CLUSTERED_KERNEL_FORMAT } from './utils/SurfaceDiffusion.js'
       import { BakeFile, hashArrays } from '../../utils/bakeFile.js'
+      import { StatsGPUTimer } from '../../utils/StatsGPUTimer.js'
 
       // ---- A plaster statuette on a turntable in a sand-coloured studio, under two soft boxes ----
 
@@ -156,6 +157,7 @@
       stats.averageFps.logs.push(60)
       document.body.appendChild(stats.dom)
       stats.init(renderer)
+      const gpuTimer = new StatsGPUTimer(renderer)
 
       const scene = new THREE.Scene()
       scene.background = BACKGROUND
@@ -349,6 +351,9 @@
       }
 
       const occlusionAmount = uniform(1)
+      // three lightens the occlusion of pale surfaces, the paler the more, for the light that bounces in their crevices:
+      // these exponents darken it back
+      const OCCLUSION_POWER = { statuette: 2.25, floor: 1.6 }
       const bounceAmount = uniform(1)
 
       // The masks and the radiosity work on the lighting mesh, which turns with the drawn one
@@ -401,7 +406,7 @@
             [fill, visibility.y],
           ]),
         )
-      material.aoNode = mix(float(1), attribute('occlusion', 'float'), occlusionAmount)
+      material.aoNode = mix(float(1), attribute('occlusion', 'float').pow(OCCLUSION_POWER.statuette), occlusionAmount)
       material.emissiveNode = diffuseColor.rgb.mul(bounce).mul(bounceAmount.div(Math.PI))
       const statuette = new THREE.Mesh(geometry, material)
       statuette.name = 'statuette'
@@ -498,7 +503,7 @@
       })
 
       const floorMaterial = muslin('floor', vec2(positionLocal.x, positionLocal.z.negate()))
-      floorMaterial.aoNode = floorOcclusion.aoNode
+      floorMaterial.aoNode = floorOcclusion.aoNode.pow(OCCLUSION_POWER.floor)
       // a half-disc in front of the cove
       const floor = new THREE.Mesh(
         new THREE.CircleGeometry(SWEEP.width / 2, 96, Math.PI, Math.PI).rotateX(-Math.PI / 2),
@@ -512,7 +517,7 @@
       sweep.add(cove)
 
       const platterMaterial = new THREE.MeshStandardNodeMaterial({ name: 'platter', color: '#b8b1a6', roughness: 0.55 })
-      platterMaterial.aoNode = platterOcclusion.aoNode
+      platterMaterial.aoNode = platterOcclusion.aoNode.pow(OCCLUSION_POWER.floor)
       const platterTop = new THREE.Mesh(
         new THREE.CircleGeometry(PLATTER - FILLET, 160).rotateX(-Math.PI / 2).translate(0, TOP, 0),
         platterMaterial,
@@ -591,7 +596,7 @@
 
       // Each kind: the key of what it's baked from; bake(progress), which traces it, shows it and resolves to what the
       // file keeps, reporting its share done; show(value), which shows the file's, throwing where it doesn't fit; and
-      // about its seconds on a Mac mini, all baking at once, which weigh it in the progress bar
+      // about its seconds on an M5 Pro, all baking at once, which weigh it in the progress bar
       const bakes = {
         masks: {
           key: `${sceneHash}|${VISIBILITY_MASKS_FORMAT}|${MASKS_BAKE.resolution}|${MASKS_BAKE.tMin}`,
@@ -784,8 +789,8 @@
       gui.add(params, 'turntable', 0, 1, 0.01).name('turntable (rad/s)')
 
       // The masks' spread over the surface while the statuette turns, at σ = softness: 'clustered' one gather built in
-      // workers for that σ, an approximation (0.3 ms of the mini's GPU; the starting softness's built as the page
-      // loads, another's after its change, about 17 s on the mini at 1.5 cm), 'none' ⌈σ²·maxRate⌉ explicit steps a
+      // workers for that σ, an approximation (0.3 ms of an M5 Pro's GPU; the starting softness's built as the page
+      // loads, another's after its change, about 17 s on an M5 Pro at 1.5 cm), 'none' ⌈σ²·maxRate⌉ explicit steps a
       // frame (175 at 1.5 cm, 2.6 ms)
       const masksFolder = gui.addFolder('Self-shadow visibility masks')
       let kernelBuild = 0
@@ -818,7 +823,7 @@
         .onChange(setMotionKernel)
 
       // The transfer's evaluation is one compute over the lighting vertices whenever a light moves in their frame
-      // (0.04 ms of the mini's GPU at order 4 and 4 × 4 samples); a new rays count bakes again in workers (2.6 s at
+      // (0.04 ms of an M5 Pro's GPU at order 4 and 4 × 4 samples); a new rays count bakes again in workers (2.6 s at
       // 256)
       const transferFolder = gui.addFolder('Self-shadow radiance transfer')
       transferFolder.add(transfer, 'order', [2, 3, 4])
@@ -890,8 +895,7 @@
         for (const shadow of shadows) shadow.render(renderer, scene, camera)
         pipeline.render()
         stats.update()
-        renderer.resolveTimestampsAsync('compute')
-        renderer.resolveTimestampsAsync('render')
+        gpuTimer.update()
       })
       loading.done()
     </script>

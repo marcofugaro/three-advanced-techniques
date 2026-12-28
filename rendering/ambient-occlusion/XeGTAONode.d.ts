@@ -1,7 +1,7 @@
 // XeGTAO ambient occlusion at a fraction of the resolution, denoised and accumulated over frames. On the ambient
 // light alone, from an opaque prepass's depth:
 //
-//   prePass.contextNode = context({ getAO: null }) // the prepass mustn't read the AO it feeds
+//   prePass.contextNode = context({ ao: null }) // the prepass mustn't read the AO it feeds
 //   const occlusion = xeGTAO(prePass.getTextureNode('depth'), camera, { radius: 0.5 }) // world units
 //   scenePass.contextNode = builtinAOContext(occlusion.getMaterialAONode())
 //   await occlusion.compileAsync(renderer) // optional: compiles its passes ahead of the first frame
