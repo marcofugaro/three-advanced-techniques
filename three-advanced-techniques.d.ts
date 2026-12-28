@@ -20,6 +20,7 @@ export * from './rendering/precomputed-lighting/SelfShadowVisibilityMasks.js'
 export * from './rendering/screen-space-reflections/SSRNode.js'
 export * from './rendering/taau/TAAUNode.js'
 
+export * from './simulations/grains/GrainsSimulation.js'
 export * from './simulations/noodles/NoodleSimulation.js'
 export * from './simulations/noodles/WormSimulation.js'
 export * from './simulations/reaction-diffusion/ReactionDiffusionSimulation2D.js'

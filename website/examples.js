@@ -38,6 +38,15 @@ export const EXAMPLE_CATEGORIES = [
         description:
           'A corridor of orange neon arches over a glossy floor, its reflections blurred like brushed metal, with a neon smiley grinning on the far wall.',
       },
+      {
+        id: 'living-sculpture',
+        title: 'Living Sculpture',
+        page: 'examples/living-sculpture.html',
+        screenshot: 'examples/screenshots/living-sculpture.webp',
+        technique: null,
+        description:
+          'A cloud of satin balls floating and slowly changing shape at the end of a long, dark room, in a low sun through tall windows.',
+      },
     ],
   },
   {
@@ -139,6 +148,15 @@ export const EXAMPLE_CATEGORIES = [
         screenshot: 'simulations/noodles/worms.webp',
         technique: 'noodles',
         description: 'Soft, slimy worms built on the noodles squirm in a tray and crawl together into a tangled blob.',
+      },
+      {
+        id: 'grains',
+        title: 'Grains',
+        page: 'simulations/grains/index.html',
+        screenshot: 'simulations/grains/index.webp',
+        technique: 'grains',
+        description:
+          'Wet sand poured from a tall, thin column onto a lab bench, where it lands in a soft heap that slowly slumps, from dry to sticky.',
       },
       {
         id: 'reaction-diffusion',
