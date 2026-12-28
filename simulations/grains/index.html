@@ -1,0 +1,546 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Grains</title>
+    <link rel="stylesheet" href="../../utils/lab/lab.css" />
+    <script type="importmap">
+      {
+        "imports": {
+          "three": "https://cdn.jsdelivr.net/npm/three@0.188.0/build/three.webgpu.js",
+          "three/webgpu": "https://cdn.jsdelivr.net/npm/three@0.188.0/build/three.webgpu.js",
+          "three/tsl": "https://cdn.jsdelivr.net/npm/three@0.188.0/build/three.tsl.js",
+          "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.188.0/examples/jsm/",
+          "lil-gui": "https://cdn.jsdelivr.net/npm/lil-gui@0.21.0/dist/lil-gui.esm.js",
+          "stats-gl": "https://cdn.jsdelivr.net/npm/stats-gl@4.2.3/+esm"
+        }
+      }
+    </script>
+  </head>
+  <body>
+    <div id="loading">
+      <p class="loading-title">Grains</p>
+      <div class="loading-bar" role="progressbar" aria-label="Loading"></div>
+      <p class="loading-stage" aria-live="polite">Loading</p>
+    </div>
+    <script type="module">
+      import * as THREE from 'three/webgpu'
+      import {
+        Fn,
+        If,
+        atomicLoad,
+        atomicMin,
+        atomicStore,
+        clamp,
+        dot,
+        float,
+        floatBitsToUint,
+        instanceIndex,
+        instancedArray,
+        ivec2,
+        length,
+        mix,
+        positionLocal,
+        positionPrevious,
+        round,
+        select,
+        smoothstep,
+        texture,
+        textureStore,
+        uint,
+        uintBitsToFloat,
+        uniform,
+        uvec2,
+        vec3,
+        vec4,
+      } from 'three/tsl'
+      import { GrainsSimulation } from './GrainsSimulation.js'
+      import { HAND, Lab, seededRandom } from '../../utils/lab/Lab.js'
+      import { mergeVertices } from 'three/addons/utils/BufferGeometryUtils.js'
+      import { FixedTimestep } from '../../utils/FixedTimestep.js'
+
+      // Grains: wet sand poured from a tall, thin column onto the lab bench, where it slumps into a heap that holds
+      // steep sides, and spills over the edges onto the floor. Drag the sand to pull up a handful; let go to drop it,
+      // or fling it.
+      const params = {
+        // Drop (rebuilds)
+        count: 12000,
+        radius: 0.008, // m
+        seed: 1,
+        // Simulation (live)
+        sand: 'Wet',
+        cohesion: 400,
+        viscosity: 800,
+        damping: 8,
+        friction: 0.5,
+        staticFriction: 0.8,
+        substeps: 16,
+        iterations: 2,
+        cohesionInterval: 1,
+        timeScale: 1,
+        grabRadius: 0.08, // m
+        grabLead: 1, // display frames
+      }
+      const LIVE = [
+        'cohesion',
+        'viscosity',
+        'damping',
+        'friction',
+        'staticFriction',
+        'iterations',
+        'cohesionInterval',
+        'timeScale',
+      ]
+      // From dry sand, which runs into a low heap, to sticky sand, which lands in steep lumps. Sticky holds the most
+      // cohesion 16 substeps can for grains of 8 mm.
+      const SANDS = {
+        Dry: { cohesion: 0, viscosity: 0, damping: 2 },
+        Damp: { cohesion: 250, viscosity: 0, damping: 6 },
+        Wet: { cohesion: 400, viscosity: 800, damping: 8 },
+        Sticky: { cohesion: 580, viscosity: 800, damping: 8 },
+      }
+      // A column of `radius`, its foot `height` above the bench.
+      const DROP = { radius: 0.06, height: 0.4 }
+      const SAND = { color: '#d9b466', roughness: 0.85 }
+
+      // On phones: the same sand in larger grains and fewer substeps. Larger grains heap as steeply at less cohesion,
+      // Sticky's the most that 4 substeps can hold. Dry takes a trace of cohesion: larger grains bounce apart without.
+      const LOW = { count: 2000, radius: 0.0145, substeps: 4 }
+      const LOW_COHESION = 0.115 // × each sand's
+
+      const lab = await Lab.create({ title: 'Grains' })
+      if (lab.tier === 'Low') {
+        Object.assign(SANDS.Dry, { cohesion: 80, damping: 4 })
+        for (const sand of Object.values(SANDS)) sand.cohesion = Math.floor(sand.cohesion * LOW_COHESION)
+        Object.assign(params, LOW, SANDS[params.sand])
+      }
+
+      // The hand: a drag that starts on the sand grabs the grains within grabRadius of the grain under the pointer
+      // and carries them along the pointer's ray, as far from the camera as that grain was. Every substep moves each
+      // grain exactly where the hand carries its place in the hand: no spring, so the handful neither trails nor
+      // overshoots the hand, at any speed the solver allows. The hand closes over `close` seconds: till then each place
+      // follows its grain, gathering toward the hand, so the handful balls up round it; then within core × grabRadius
+      // the places hold. Beyond, the grip fades to nothing at grabRadius, and the places keep following their grains,
+      // gathering: the rim stretches, so a wet handful tears off and pulls strands after it.
+      // Let go, the grains fall or fly at the hand's speed. All on the GPU, from the press's frame: the grain is
+      // picked there and the force waits on nothing; the press reads back only whether it found one, 4 bytes, to
+      // tell a grab from an orbit.
+      // The hand moves smoothly at any frame rate: it follows a line fitted to every report the pointer sent, at the
+      // time each was sent; each batch of steps carries it, an even share a substep, to where the pointer will be
+      // when the batch's last step shows.
+      // core: share of grabRadius; gather: 1/s; close: s; reach: grain radii
+      const GRAB = { core: 0.5, gather: 10, close: 0.3, reach: 1.2 }
+      // The pointer's line: each report's weight rises from 0 over `rise` ms and falls back over `fall` ms, so reports
+      // come and go without a jump; `ridge` (ms²) holds the slope down while the reports span too little time to tell
+      // a speed, as just after the press. A second line, its weights falling over brake / 2 ms (2 report gaps at
+      // least), follows the newest reports: when it runs slower than `brakeAt` of the first along it, the pointer is
+      // stopping, and the slope eases down with it, so the hand doesn't carry on past the stop.
+      const FIT = { rise: 16, fall: 48, ridge: 8, brake: 48, brakeAt: 0.8 }
+      const NONE = 0x7f7fffff // the largest float's bits: no grain picked
+      const hand = {
+        from: uniform(new THREE.Vector3()), // the pointer's ray
+        direction: uniform(new THREE.Vector3(0, 0, -1)),
+        lastFrom: uniform(new THREE.Vector3()), // where the last batch of steps left it
+        lastDirection: uniform(new THREE.Vector3(0, 0, -1)),
+        // the batch of substeps: substep k starts when the force hook's time reads t0 + k dt
+        t0: uniform(0),
+        substeps: uniform(1),
+        dt: uniform(1), // a substep's seconds
+        decay: uniform(1), // the share of a velocity the solver keeps over a substep before it moves a grain
+        gather: uniform(0), // the share of a following place's offset gathered a substep
+        closing: uniform(1), // 0 at the press to 1 once the hand has closed: how firmly the places hold
+        heldFor: 0, // simulated seconds since the press
+        lift: uniform(new THREE.Vector3()), // against gravity
+        radius: uniform(params.grabRadius),
+        holding: uniform(0),
+        pointer: -1, // the press holding, from pointerdown to pointerup
+        samples: [], // its recent reports, coalesced ones included: [time, clientX, clientY]
+        reports: [], // the times of its last reports, rest copies left out
+        aimed: new THREE.Vector2(), // where it will be on screen, in normalized device coordinates
+        frames: [], // the last frame intervals, ms
+        refreshMs: 1000 / 60, // the display's frame interval: the shortest recent one
+        raycaster: new THREE.Raycaster(),
+        // the picked grain's distance along the ray, as bits: positive floats sort as their bits do
+        picked: instancedArray(new Uint32Array([NONE]), 'uint').toAtomic(),
+        // that distance, and 1 if a grain was picked: a texture, as the solver's predict pass has no storage buffer
+        // to spare
+        found: new THREE.StorageTexture(1, 1),
+        pick: null, // the pick pass, per simulation
+        grabbing: false, // from a press on the sand to its release
+      }
+      hand.found.type = THREE.HalfFloatType
+      const clearPick = Fn(() => {
+        atomicStore(hand.picked.element(0), uint(NONE))
+      })().compute(1)
+      const resolvePick = Fn(() => {
+        const bits = atomicLoad(hand.picked.element(0)).toVar()
+        const found = select(bits.lessThan(uint(NONE)), float(1), float(0))
+        textureStore(hand.found, uvec2(0, 0), vec4(uintBitsToFloat(bits).mul(found), found, 0, 0))
+      })().compute(1)
+      // The nearest grain along the ray, among spheres of GRAB.reach radii around them.
+      function pickPass(simulation, count, radius) {
+        const reachSq = (GRAB.reach * radius) ** 2
+        return Fn(() => {
+          If(instanceIndex.lessThan(count), () => {
+            const offset = simulation.spheresByIdNode.element(instanceIndex).xyz.sub(hand.from).toVar()
+            const along = dot(offset, hand.direction).toVar()
+            const asideSq = dot(offset, offset).sub(along.mul(along))
+            If(along.greaterThan(0).and(asideSq.lessThan(reachSq)), () => {
+              atomicMin(hand.picked.element(0), floatBitsToUint(along))
+            })
+          })
+        })().compute(count)
+      }
+      // A grain's place in the hand at the substep starting at `time`, as an offset from the hand, and the hand's grip
+      // on it, 0 to 1. The batch carries the hand from where the last one left it to its aim, an even share a
+      // substep: `end` is where it is when the substep ends. A grain the hand didn't hold yet (state 0) takes its
+      // place where it is. A place holds as firmly as the grip once the hand has closed, and follows its grain
+      // otherwise, where the sand's contacts left it, so the hand never packs grains into each other; `goal` is
+      // where the grain lands this substep, its place gathered toward the hand as much as it follows.
+      const placeOf = (state, p, time) => {
+        const picked = texture(hand.found).load(ivec2(0, 0)).toVar()
+        const from = hand.lastFrom.add(hand.lastDirection.mul(picked.x)).toVar()
+        const to = hand.from.add(hand.direction.mul(picked.x)).toVar()
+        const k = clamp(round(time.sub(hand.t0).div(hand.dt)), 0, hand.substeps.sub(1)).toVar()
+        const start = mix(from, to, k.div(hand.substeps)).toVar()
+        const end = mix(from, to, k.add(1).div(hand.substeps)).toVar()
+        const offset = p.sub(start).toVar()
+        const distance = length(offset).toVar()
+        const holding = hand.holding.mul(picked.y).toVar()
+        const grip = float(1).sub(smoothstep(hand.radius.mul(GRAB.core), hand.radius, distance)).mul(holding).toVar()
+        const kept = select(dot(state, state).greaterThan(0), state, offset)
+        const firm = grip.mul(hand.closing).toVar()
+        const place = mix(offset, kept, firm).toVar()
+        const goal = end.add(place).sub(offset.mul(hand.gather.mul(float(1).sub(firm))))
+        const held = holding.greaterThan(0.5).and(distance.lessThan(hand.radius))
+        return { goal, grip, place, held }
+      }
+      // The acceleration that lands each grain on its goal this substep, gravity cancelled, weighted by the grip.
+      const handForce = Fn(([p, v, state, time]) => {
+        const { goal, grip } = placeOf(state, p, time)
+        return goal.sub(p).div(hand.dt.mul(hand.decay)).sub(v).div(hand.dt).add(hand.lift).mul(grip)
+      })
+      // Each grain's place while the hand holds it; 0 otherwise.
+      const handState = Fn(([state, p, time]) => {
+        const { place, held } = placeOf(state, p, time)
+        return select(held, place, vec3(0))
+      })
+      // The usual time between the pointer's reports, ms: the median of its last 8 gaps, or 8 until there are 3. Rest
+      // copies stay out: spaced by the gap, they would hold it wherever it started, as at 2 ms after a press 0.4 ms
+      // before a report.
+      function reportGap() {
+        const { reports } = hand
+        if (reports.length < 4) return 8
+        const gaps = []
+        for (let k = 1; k < reports.length; k++) gaps.push(reports[k] - reports[k - 1])
+        gaps.sort((a, b) => a - b)
+        return THREE.MathUtils.clamp(gaps[gaps.length >> 1], 2, 20)
+      }
+      // The line through the reports seen at `now`, each weighted by its age: where it passes at the newest report's
+      // time, from that report, px, and its slope, px/ms.
+      function fitLine(now, rise, fall) {
+        const { samples } = hand
+        const [newest, x0, y0] = samples.at(-1)
+        let [sw, st, sx, sy, stt, stx, sty] = [0, 0, 0, 0, 0, 0, 0]
+        for (const [t, x, y] of samples) {
+          const age = now - t
+          const k = age < rise ? Math.max(age, 0) / rise : Math.max(0, 1 - (age - rise) / fall)
+          const u = t - newest
+          ;[sw, st, sx, sy] = [sw + k, st + k * u, sx + k * (x - x0), sy + k * (y - y0)]
+          ;[stt, stx, sty] = [stt + k * u * u, stx + k * u * (x - x0), sty + k * u * (y - y0)]
+        }
+        if (sw <= 0) return null
+        const [mt, mx, my] = [st / sw, sx / sw, sy / sw]
+        const spread = stt - sw * mt * mt + FIT.ridge
+        const [slopeX, slopeY] = [(stx - sw * mt * mx) / spread, (sty - sw * mt * my) / spread]
+        return { x: mx - slopeX * mt, y: my - slopeY * mt, slopeX, slopeY }
+      }
+      // A frame reaches the screen about a display frame after the system's cursor shows the same report, so the hand
+      // aims ahead along the pointer's line: where it is at time `when` (ms, the events' clock), seen at `now`. Past
+      // the newest report the line runs at most 1.5 report gaps further than `now` needs, and fades back to that
+      // report (12 ms half-life) once the reports stop.
+      function aim(when, now) {
+        const [newest, x0, y0] = hand.samples.at(-1)
+        let [x, y] = [x0, y0]
+        const line = fitLine(now, FIT.rise, FIT.fall)
+        if (line) {
+          let { slopeX, slopeY } = line
+          const gap = reportGap()
+          const speedSq = slopeX * slopeX + slopeY * slopeY
+          const span = Math.max(FIT.brake, 4 * gap) / 2
+          const recent = FIT.brake > 0 && speedSq > 0 ? fitLine(now, Math.min(FIT.rise, span), span) : null
+          if (recent) {
+            const along = (recent.slopeX * slopeX + recent.slopeY * slopeY) / speedSq
+            const share = THREE.MathUtils.clamp(along / FIT.brakeAt, 0, 1)
+            slopeX *= share
+            slopeY *= share
+          }
+          const ahead = Math.min(when - newest, Math.max(0, when - now) + 1.5 * gap)
+          const fade = 0.5 ** (Math.max(0, now - newest - 1.5 * gap) / 12)
+          x += line.x + slopeX * ahead * fade
+          y += line.y + slopeY * ahead * fade
+        }
+        const rect = canvas.getBoundingClientRect()
+        hand.aimed.set(((x - rect.left) / rect.width) * 2 - 1, 1 - ((y - rect.top) / rect.height) * 2)
+        hand.raycaster.setFromCamera(hand.aimed, lab.camera)
+        hand.from.value.copy(hand.raycaster.ray.origin)
+        hand.direction.value.copy(hand.raycaster.ray.direction)
+      }
+      function release() {
+        hand.pointer = -1
+        hand.samples.length = 0
+        hand.reports.length = 0
+        hand.holding.value = 0
+        hand.grabbing = false
+      }
+      // The lab moves a grab only once its press is answered: the hand follows the pressed pointer itself, from every
+      // report it sent since the last event.
+      const canvas = lab.renderer.domElement
+      function track(event) {
+        const { samples } = hand
+        const reports = event.getCoalescedEvents?.() ?? []
+        for (const report of reports.length ? reports : [event]) {
+          const t = report.timeStamp
+          const last = samples.at(-1)
+          if (last && t <= last[0]) continue
+          // A mouse reports only when it moves: after a pause, it rested where it was until a gap before this report.
+          const gap = reportGap()
+          if (last && t - last[0] > 2 * gap) {
+            const rests = []
+            for (let rest = t - gap; rest > last[0] + gap / 2 && rests.length < 150 / gap; rest -= gap) {
+              rests.unshift([rest, last[1], last[2]])
+            }
+            samples.push(...rests)
+          }
+          samples.push([t, report.clientX, report.clientY])
+          hand.reports.push(t)
+          if (hand.reports.length > 9) hand.reports.shift()
+        }
+        while (samples.length > 2 && samples.at(-1)[0] - samples[0][0] > 150) samples.shift()
+      }
+      canvas.addEventListener(
+        'pointerdown',
+        (event) => {
+          if (hand.pointer !== -1) release() // a second finger zooms and pans
+          else if (event.button === 0) {
+            hand.pointer = event.pointerId
+            track(event)
+          }
+        },
+        { capture: true },
+      )
+      window.addEventListener('pointermove', (event) => event.pointerId === hand.pointer && track(event))
+      for (const type of ['pointerup', 'pointercancel']) {
+        window.addEventListener(type, (event) => event.pointerId === hand.pointer && release())
+      }
+      // Holds from the press; the pick's flag on the GPU keeps a miss from moving anything.
+      async function grabs() {
+        if (!spheres || hand.pointer === -1) return false
+        const now = performance.now()
+        aim(now, now)
+        hand.lastFrom.value.copy(hand.from.value)
+        hand.lastDirection.value.copy(hand.direction.value)
+        hand.holding.value = 1
+        hand.heldFor = 0
+        lab.renderer.compute([clearPick, hand.pick, resolvePick])
+        const [bits] = new Uint32Array(await lab.renderer.getArrayBufferAsync(hand.picked.value))
+        if (bits === NONE) hand.holding.value = 0
+        hand.grabbing = bits !== NONE && hand.holding.value === 1
+        return hand.grabbing
+      }
+
+      let spheres = null
+      let mesh = null
+      let shapes = null // the grain's geometry, coarse and fine
+      // Seconds since the last step and simulated seconds this frame: each grain is drawn ahead by its velocity,
+      // and was a frame's motion behind that a frame ago.
+      const ahead = uniform(0)
+      const frame = uniform(0)
+
+      // The solver's clock, mirrored, to know before an update which frames step and when each batch of steps ends.
+      const timestep = new FixedTimestep()
+
+      function applySettings() {
+        if (!spheres) return
+        for (const key of LIVE) spheres[key] = params[key]
+        // Each substep its own fixed step, so the steps follow the frames: every frame runs some at any frame rate,
+        // and grains are drawn at most a substep ahead. At most a 60 Hz frame's worth a frame, and one more for jitter:
+        // a frame that caught up on a late one would run late too, and the frame rate would stay down.
+        spheres.substeps = 1
+        spheres.timeStep = 1 / (60 * params.substeps)
+        spheres.maxSteps = Math.ceil(params.timeScale * params.substeps) + 1
+      }
+
+      // Close-packed layers of grains filling the column, set in the hollows of the layer below, 2% of a diameter
+      // apart: the jitter can't make them overlap, and cohesion has little to pull together on the way down.
+      function column() {
+        const { count, radius } = params
+        const random = seededRandom(params.seed)
+        const gap = radius * 2.04
+        const row = (gap * Math.sqrt(3)) / 2
+        const rise = gap * Math.sqrt(2 / 3)
+        const layer = (offsetX, offsetZ) => {
+          const points = []
+          for (let k = -Math.ceil(DROP.radius / row) - 1; k * row <= DROP.radius + row; k++) {
+            for (let i = -Math.ceil(DROP.radius / gap) - 1; i * gap <= DROP.radius + gap; i++) {
+              const x = i * gap + (k & 1) * gap * 0.5 + offsetX
+              const z = k * row + offsetZ
+              if (x * x + z * z <= DROP.radius ** 2) points.push([x, z])
+            }
+          }
+          return points
+        }
+        const layers = [layer(0, 0), layer(gap * 0.5, row / 3), layer(0, (row * 2) / 3)]
+        const jitter = () => (random() - 0.5) * radius * 0.02
+        const centres = new Float32Array(count * 3)
+        let level = 0
+        let i = 0
+        while (i < count) {
+          for (const [x, z] of layers[level % 3]) {
+            if (i === count) break
+            centres.set([x + jitter(), DROP.height + radius + level * rise, z + jitter()], i * 3)
+            i++
+          }
+          level++
+        }
+        return { centres: new THREE.BufferAttribute(centres, 3), top: DROP.height + (level + 1) * rise }
+      }
+
+      function build() {
+        Lab.stage('Pouring the grains')
+        const { centres, top } = column()
+        // The floor round the bench, up past the column's top.
+        const reach = lab.table.width
+        const bounds = new THREE.Box3(
+          new THREE.Vector3(-reach, -lab.table.height, -reach),
+          new THREE.Vector3(reach, top + 0.2, reach),
+        )
+        const next = new GrainsSimulation(centres, {
+          radius: params.radius,
+          bounds,
+          colliders: lab.colliders,
+          force: (position, velocity, id, state, time) => handForce(position, velocity, state, time),
+          state: (state, position, velocity, id, time) => handState(state, position, time),
+        })
+
+        const material = new THREE.MeshStandardNodeMaterial({ name: 'grains', ...SAND })
+        const centre = next.spheresByIdNode.element(instanceIndex).xyz
+        const velocity = next.velocitiesByIdNode.element(instanceIndex).xyz
+        material.positionNode = Fn((builder) => {
+          const now = centre.add(velocity.mul(ahead))
+          if (builder.needsPreviousData()) positionPrevious.assign(positionLocal.add(now.sub(velocity.mul(frame))))
+          return positionLocal.add(now)
+        })()
+
+        if (mesh) {
+          lab.scene.remove(mesh)
+          shapes.coarse.dispose()
+          shapes.fine.dispose()
+          mesh.material.dispose()
+          spheres.dispose()
+        }
+        spheres = next
+        timestep.reset()
+        hand.pick = pickPass(next, params.count, params.radius)
+        applySettings()
+        // Indexed: each pass shades every corner once instead of once per face.
+        const shape = (detail) =>
+          mergeVertices(new THREE.IcosahedronGeometry(params.radius, detail).deleteAttribute('uv'))
+        shapes = { coarse: shape(1), fine: shape(2) }
+        mesh = new THREE.InstancedMesh(shapes.coarse, material, params.count)
+        mesh.name = 'grains'
+        mesh.frustumCulled = false // the grains go where the simulation takes them
+        lab.add(mesh)
+      }
+
+      build()
+
+      lab.onFrame((delta, time) => {
+        // 80 faces while a grain spans a dozen pixels, where finer ones would each cover under a pixel; 320 once the
+        // camera comes close enough for the outline's facets to show
+        const distance = lab.camera.position.distanceTo(lab.controls.target)
+        const focal = window.innerHeight / 2 / Math.tan(THREE.MathUtils.degToRad(lab.camera.fov) / 2)
+        mesh.geometry = (params.radius / distance) * focal > 8 ? shapes.fine : shapes.coarse
+        if (delta > 0) {
+          hand.frames.push(delta * 1000)
+          if (hand.frames.length > 8) hand.frames.shift()
+          hand.refreshMs = THREE.MathUtils.clamp(Math.min(...hand.frames), 4, 1000 / 60)
+        }
+        timestep.dt = spheres.timeStep
+        timestep.maxSteps = spheres.maxSteps
+        const steps = timestep.advance(delta * spheres.timeScale)
+        // The hand moves only with the steps: each batch carries it from where the last left it to where the pointer
+        // will be grabLead display frames after the batch's simulated end.
+        if (hand.holding.value && steps > 0) {
+          hand.lastFrom.value.copy(hand.from.value)
+          hand.lastDirection.value.copy(hand.direction.value)
+          const end = time - (timestep.alpha * spheres.timeStep * 1000) / spheres.timeScale
+          aim(end + params.grabLead * hand.refreshMs, time)
+        }
+        // The batch on the clock the force hook reads: its start plus k substeps.
+        const dt = spheres.timeStep / spheres.substeps
+        if (steps > 0) {
+          hand.t0.value = spheres.time
+          hand.substeps.value = steps * spheres.substeps
+        }
+        hand.dt.value = dt
+        // the solver damps a velocity before it moves the grain
+        hand.decay.value = Math.exp(-spheres.damping * dt)
+        hand.gather.value = 1 - Math.exp(-GRAB.gather * dt)
+        if (hand.holding.value) hand.heldFor += steps * spheres.timeStep
+        hand.closing.value = GRAB.close > 0 ? Math.min(1, hand.heldFor / GRAB.close) : 1
+        hand.lift.value.copy(spheres.gravity).negate()
+        hand.radius.value = params.grabRadius
+        spheres.update(lab.renderer, delta)
+        ahead.value = spheres.alpha * spheres.timeStep
+        frame.value = delta * params.timeScale
+      })
+      lab.onReset(() => {
+        params.seed++
+        build()
+      })
+      lab.onGrab({
+        hit: grabs,
+        start: () => {}, // holding since the press
+        end: release,
+        cursors: () => (hand.grabbing ? HAND : null), // no hover test: it would read back
+      })
+
+      const drop = lab.gui.addFolder('Drop')
+      drop.add(params, 'count', 1000, 40000, 1000).onFinishChange(build)
+      drop.add(params, 'radius', 0.004, 0.02, 0.001).name('radius (m)').onFinishChange(build)
+
+      const simulation = lab.gui.addFolder('Simulation')
+      simulation.add(params, 'sand', Object.keys(SANDS)).onChange((name) => {
+        Object.assign(params, SANDS[name])
+        for (const controller of simulation.controllers) controller.updateDisplay()
+        applySettings()
+      })
+      simulation.add(params, 'cohesion', 0, 1000, 10).name('cohesion (m/s²)').onChange(applySettings)
+      simulation.add(params, 'viscosity', 0, 1000, 10).name('viscosity (1/s)').onChange(applySettings)
+      simulation.add(params, 'damping', 0, 10, 0.1).name('air damping (1/s)').onChange(applySettings)
+      simulation.add(params, 'substeps', 1, 16, 1).onChange(applySettings)
+      simulation.add(params, 'iterations', 1, 8, 1).onChange(applySettings)
+      simulation.add(params, 'cohesionInterval', 1, 4, 1).name('cohesion every n substeps').onChange(applySettings)
+      simulation.add(params, 'friction', 0, 1.5, 0.05).onChange(applySettings)
+      simulation.add(params, 'staticFriction', 0, 1.5, 0.05).name('static friction').onChange(applySettings)
+      simulation.add(params, 'timeScale', 0, 2, 0.05).name('time scale').onChange(applySettings)
+      simulation.add(params, 'grabLead', 0, 3, 0.25).name('grab lead (frames)')
+
+      // The panel shows a few of the GUI's controls; P swaps it for the GUI
+      const panel = lab.panel
+      panel.add(lab, 'reset')
+      panel.title('Drop')
+      panel.add(params, 'count')
+      panel.add(params, 'radius')
+      panel.title('Simulation')
+      panel.add(params, 'sand')
+      panel.add(params, 'cohesion')
+      panel.add(params, 'friction')
+      panel.add(params, 'timeScale')
+
+      lab.ready()
+    </script>
+  </body>
+</html>
