@@ -1,10 +1,11 @@
 /**
  * Builds the website's docs data, website/data/docs.json: each main module's API from its .d.ts, each technique's
  * README rendered to HTML, and which demo pages use which modules. Then writes each of the site's routes a page,
- * website/<route>/index.html, a copy of website/index.html with its own <base>, title and description: neither GitHub
- * Pages nor the dev server serve one page for every path.
+ * website/<route>/index.html, a copy of website/index.html with its own <base>, title, description and Open Graph tags:
+ * neither GitHub Pages nor the dev server serve one page for every path.
  *
  *   npm run docs
+ *   npm run docs -- --tag-demos    // the deploy's: also writes the Open Graph tags into the demo pages themselves
  *
  * The main modules are the ones three-advanced-techniques.d.ts re-exports from outside a utils/ folder, grouped by the root README's sections.
  * utils/GPUTierDetector.js joins them as a utility, read from its JSDoc.
@@ -1257,6 +1258,18 @@ function metaDescription(text) {
   return `${sentence.slice(0, 159).replace(/\s+\S*$/, '')}…`
 }
 
+/** The tags link previews read. Their URLs are absolute, as crawlers require. */
+function openGraph({ title, description, path, image }) {
+  return [
+    '<meta property="og:type" content="website" />',
+    `<meta property="og:title" content="${escapeHtml(title)}" />`,
+    `<meta property="og:description" content="${escapeHtml(metaDescription(description))}" />`,
+    `<meta property="og:url" content="${LIVE}${path}" />`,
+    `<meta property="og:image" content="${LIVE}${image}" />`,
+    '<meta name="twitter:card" content="summary_large_image" />',
+  ].join('\n    ')
+}
+
 const examples = EXAMPLE_CATEGORIES.flatMap((category) => category.examples)
 const routes = [
   {
@@ -1268,6 +1281,7 @@ const routes = [
     path: `examples/${e.id}/`,
     title: `${e.title} · Examples · ${pkg.name}`,
     description: e.description,
+    image: e.screenshot,
   })),
   {
     path: 'docs/',
@@ -1310,7 +1324,7 @@ for (const route of routes) {
 mkdirSync(join(root, dirname(OUT)), { recursive: true })
 writeFileSync(join(root, OUT), `${JSON.stringify(docs, null, 1)}\n`)
 
-/** A route's page: the shell with the route's base, title and description. */
+/** A route's page: the shell with the route's base, title, description and Open Graph tags. */
 function routePage(route) {
   let html = shell
   const swap = (pattern, replacement) => {
@@ -1320,6 +1334,7 @@ function routePage(route) {
   swap(/<base href="[^"]*" \/>/, `<base href="${'../'.repeat(route.path.split('/').filter(Boolean).length)}" />`)
   swap(/<title>[^<]*<\/title>/, `<title>${escapeHtml(route.title)}</title>`)
   swap(/(<meta\s+name="description"\s+content=")[^"]*(")/, `$1${escapeHtml(metaDescription(route.description))}$2`)
+  swap(/<meta property="og:type"[^]*<meta name="twitter:card"[^>]*>/, openGraph({ image: examples[0].screenshot, ...route }))
   return `${ROUTE_MARK}\n${html}`
 }
 
@@ -1344,6 +1359,18 @@ for (const entry of readdirSync(join(root, SITE), { recursive: true })) {
   unlinkSync(file)
   removed++
   for (let dir = dirname(file); dir !== join(root, SITE) && readdirSync(dir).length === 0; dir = dirname(dir)) rmdirSync(dir)
+}
+
+if (process.argv.includes('--tag-demos')) {
+  for (const { title, description, page, screenshot } of examples) {
+    if (!exists(page)) continue
+    const html = read(page)
+    if (html.includes('property="og:')) continue
+    if (!html.includes('</title>')) throw new Error(`${page}: no <title> to put the Open Graph tags after`)
+    const path = page.replace(/(^|\/)index\.html$/, '$1')
+    const tags = openGraph({ title: `${title} · ${pkg.name}`, description, path, image: screenshot })
+    writeFileSync(join(root, page), html.replace('</title>', () => `</title>\n    ${tags}`))
+  }
 }
 
 const declarationCount = Object.values(modules).reduce((sum, m) => sum + m.declarations.length, 0)
