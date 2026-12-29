@@ -256,37 +256,32 @@ function renderGallery(mainEl, ctx) {
 
 // The screenshot covers the demo, its own loading screen included, until the scene has drawn. The demo pages are
 // same-origin, so this reads their loading screen (<loading-screen>, or worm-monster's #loading): its stage and bar go
-// on the screenshot's label, and its done class, once its own fade is over, reveals the demo. Worm-monster's ready
-// class, its Start button over the loaded scene, reveals at once. A page without one reveals three of its frames
-// after its canvas is in, so the first has drawn; a failed load reveals at once, to show its error.
+// on the screenshot's label, and its done class reveals the demo. The scene moves from then on, so its loading screen
+// goes without its fade, which would hide the start. Worm-monster's ready class, its Start button over the loaded scene,
+// reveals at once. A page without one reveals three of its frames after its canvas is in, so the first has drawn; a
+// failed load reveals at once, to show its error.
 const GIVE_UP_MS = 60_000
 
 function watchLoading(iframe, stage) {
   const label = stage.querySelector('.stage-loading-text')
   const progress = stage.querySelector('.stage-progress')
   let loaded = false
-  let revealTimer = 0
+  let poll = 0
 
-  const reveal = (delay = 0) => {
-    if (revealTimer) return
-    clearInterval(poll)
+  const reveal = () => {
+    cancelAnimationFrame(poll)
     clearTimeout(giveUp)
-    revealTimer = setTimeout(() => stage.classList.add('is-loaded'), Math.max(delay, 1))
+    stage.classList.add('is-loaded')
   }
 
-  const revealAfterFrames = (win, frames) => {
-    clearInterval(poll)
-    const step = () => (--frames > 0 ? win.requestAnimationFrame(step) : reveal())
+  const revealAfterFrames = (win, frames, then) => {
+    cancelAnimationFrame(poll)
+    const step = () => {
+      if (--frames > 0) return win.requestAnimationFrame(step)
+      reveal()
+      then?.()
+    }
     win.requestAnimationFrame(step)
-  }
-
-  // A transition's longest duration plus delay, in ms
-  const fadeMs = (win, el) => {
-    const style = win.getComputedStyle(el)
-    const times = (value) => value.split(',').map((t) => parseFloat(t) * (t.trim().endsWith('ms') ? 1 : 1000) || 0)
-    const durations = times(style.transitionDuration)
-    const delays = times(style.transitionDelay)
-    return Math.min(Math.max(0, ...durations.map((d, i) => d + (delays[i] ?? delays[0] ?? 0))), 3000)
   }
 
   const check = () => {
@@ -302,7 +297,10 @@ function watchLoading(iframe, stage) {
       return
     }
     if (screen.classList.contains('failed') || screen.classList.contains('ready')) return reveal()
-    if (screen.classList.contains('done')) return reveal(fadeMs(iframe.contentWindow, screen))
+    if (screen.classList.contains('done')) {
+      screen.style.transition = 'none'
+      return revealAfterFrames(iframe.contentWindow, 2, () => (screen.style.transition = '')) // back for its next fade
+    }
     const text = screen.querySelector('.loading-stage')?.textContent.trim()
     if (text && label.textContent !== text) label.textContent = text
     const percent = screen.querySelector('[role="progressbar"]')?.getAttribute('aria-valuenow')
@@ -311,8 +309,12 @@ function watchLoading(iframe, stage) {
     if (width) progress.style.width = width
   }
 
-  const poll = setInterval(check, 100)
+  const watch = () => {
+    poll = requestAnimationFrame(watch)
+    check()
+  }
   const giveUp = setTimeout(reveal, GIVE_UP_MS)
+  watch()
   const onLoad = () => {
     loaded = true
     check()
@@ -320,9 +322,8 @@ function watchLoading(iframe, stage) {
   iframe.addEventListener('load', onLoad, { once: true })
 
   return () => {
-    clearInterval(poll)
+    cancelAnimationFrame(poll)
     clearTimeout(giveUp)
-    clearTimeout(revealTimer)
     iframe.removeEventListener('load', onLoad)
   }
 }

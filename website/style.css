@@ -1533,7 +1533,7 @@ kbd {
   height: 100%;
   border: 0;
   opacity: 0;
-  transition: opacity 0.4s;
+  transition: opacity 0.15s; /* short: the scene moves already */
 }
 
 .stage.is-loaded .stage-frame {
