@@ -31,7 +31,7 @@ jobs:
           cache: npm
       # No install scripts: puppeteer's downloads a browser the docs don't need
       - run: npm ci --ignore-scripts
-      - run: npm run docs -- --tag-demos
+      - run: npm run docs
       # The website moves to the root, over the rest of the repo; the upload leaves out .git and hidden files
       - run: cp -R website/. . && rm -rf website node_modules
       - uses: actions/configure-pages@v6

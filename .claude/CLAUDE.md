@@ -46,8 +46,8 @@ Advanced three.js WebGPU techniques, written in TSL and shipped as plain ES modu
   and one page per route (`website/{examples,docs}/<id>/index.html`, copies of `website/index.html`). Those files are
   gitignored and the deploy generates its own: run it once after cloning, rerun it after changing a `.d.ts`, a README,
   the demos, `website/index.html` or `website/quickstart.md` (the docs home's quickstart) to see the change locally,
-  and never edit the generated files by hand. It fills in each route's Open Graph tags, whose URLs are absolute, and the
-  deploy's `--tag-demos` adds them to the demo pages from `website/examples.js`: don't write them in a demo's HTML.
+  and never edit the generated files by hand. It fills in each route's Open Graph tags, whose URLs are absolute.
+  Only the website has them, never the demo pages.
 
 ## Conventions
 

@@ -5,7 +5,6 @@
  * neither GitHub Pages nor the dev server serve one page for every path.
  *
  *   npm run docs
- *   npm run docs -- --tag-demos    // the deploy's: also writes the Open Graph tags into the demo pages themselves
  *
  * The main modules are the ones three-advanced-techniques.d.ts re-exports from outside a utils/ folder, grouped by the root README's sections.
  * utils/GPUTierDetector.js joins them as a utility, read from its JSDoc.
@@ -1359,18 +1358,6 @@ for (const entry of readdirSync(join(root, SITE), { recursive: true })) {
   unlinkSync(file)
   removed++
   for (let dir = dirname(file); dir !== join(root, SITE) && readdirSync(dir).length === 0; dir = dirname(dir)) rmdirSync(dir)
-}
-
-if (process.argv.includes('--tag-demos')) {
-  for (const { title, description, page, screenshot } of examples) {
-    if (!exists(page)) continue
-    const html = read(page)
-    if (html.includes('property="og:')) continue
-    if (!html.includes('</title>')) throw new Error(`${page}: no <title> to put the Open Graph tags after`)
-    const path = page.replace(/(^|\/)index\.html$/, '$1')
-    const tags = openGraph({ title: `${title} · ${pkg.name}`, description, path, image: screenshot })
-    writeFileSync(join(root, page), html.replace('</title>', () => `</title>\n    ${tags}`))
-  }
 }
 
 const declarationCount = Object.values(modules).reduce((sum, m) => sum + m.declarations.length, 0)
