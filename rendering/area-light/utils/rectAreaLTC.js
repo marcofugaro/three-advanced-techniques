@@ -6,7 +6,7 @@
  * tables, built when the first shader reads them, in place of `RectAreaLightNode.setLTC()`.
  *
  *   import { horizonClip, ltcBasis, ltcFormFactor, ltcLobe, rectAreaCorners, rectAreaDiffuseFormFactor, rectAreaFacing }
- *     from 'three-advanced-techniques/rendering/area-light/utils/rectAreaLTC.js'
+ *     from 'three-advanced-techniques'
  *
  *   // in a PhysicalLightingModel subclass; the lobe can be built once per pixel and shared by every light
  *   directRectArea({ lightPosition, halfWidth, halfHeight, lightColor, reflectedLight }, builder) {

@@ -4,7 +4,7 @@ import { BufferAttribute, BufferGeometry, Uint16BufferAttribute, Uint32BufferAtt
  * mergeVerticesFast — three's BufferGeometryUtils.mergeVertices(), with the same result, many
  * times faster.
  *
- *   import { mergeVerticesFast } from 'three-advanced-techniques/simulations/reaction-diffusion/utils/mergeVerticesFast.js'
+ *   import { mergeVerticesFast } from './mergeVerticesFast.js'
  *   const merged = mergeVerticesFast(geometry) // instead of mergeVertices(geometry)
  *
  * Vertices merge when every attribute (position, normal, uv, color…) matches after rounding to

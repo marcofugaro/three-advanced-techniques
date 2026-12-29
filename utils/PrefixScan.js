@@ -3,7 +3,7 @@
  * output[c] = input[0] + … + input[c − 1] (mod 2³²) for every c below the active length. The middle step of a
  * counting sort (count → scan → scatter), of stream compaction and of binning.
  *
- *   import { PrefixScan } from 'three-advanced-techniques/utils/PrefixScan.js'
+ *   import { PrefixScan } from './PrefixScan.js'
  *
  *   const counts = instancedArray(bins, 'uint') // a count per bin, from an earlier pass (atomicAdd on counts.toAtomic())
  *   const starts = instancedArray(bins, 'uint') // each bin's first slot

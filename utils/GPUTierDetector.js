@@ -3,7 +3,7 @@
  * (vendor, architecture, limits, navigator.userAgentData), then optionally a short GPU benchmark. Plain WebGPU, no
  * three.js needed: it runs before any renderer exists, or reads one's.
  *
- *   import { GPUTierDetector } from 'three-advanced-techniques/utils/GPUTierDetector.js'
+ *   import { GPUTierDetector } from 'three-advanced-techniques'
  *
  *   const detector = new GPUTierDetector(['Low', 'Medium', 'High'], { caps: { mobile: 'Low', desktop: 'Medium' } })
  *   const found = await detector.detect() // an adapter of its own, a few ms

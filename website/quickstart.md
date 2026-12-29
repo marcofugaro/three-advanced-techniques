@@ -35,15 +35,9 @@ bloomNode.strength = 2
 
 The few that rebuild the node's shaders say so in their reference.
 
-### Import one module
+### Without a bundler
 
-Import a module by its path to load only that technique:
-
-```js
-import { bloom } from 'three-advanced-techniques/rendering/bloom/BloomNode.js'
-```
-
-Without a bundler, map the packages in an import map, and pin each URL to a version in production:
+Map the packages in an import map, and pin each URL to a version in production:
 
 ```html
 <script type="importmap">
@@ -53,7 +47,8 @@ Without a bundler, map the packages in an import map, and pin each URL to a vers
       "three/webgpu": "https://cdn.jsdelivr.net/npm/three/build/three.webgpu.js",
       "three/tsl": "https://cdn.jsdelivr.net/npm/three/build/three.tsl.js",
       "three/addons/": "https://cdn.jsdelivr.net/npm/three/examples/jsm/",
-      "three-advanced-techniques/": "https://cdn.jsdelivr.net/npm/three-advanced-techniques/"
+      "three-mesh-bvh": "https://cdn.jsdelivr.net/npm/three-mesh-bvh/build/index.module.js",
+      "three-advanced-techniques": "https://cdn.jsdelivr.net/npm/three-advanced-techniques/three-advanced-techniques.js"
     }
   }
 </script>

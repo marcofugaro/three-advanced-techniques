@@ -1,6 +1,6 @@
 // Blue noise texture generation using the void-and-cluster algorithm.
 //
-//   import { generateBlueNoiseTexture } from 'three-advanced-techniques/utils/blueNoise.js'
+//   import { generateBlueNoiseTexture } from './blueNoise.js'
 //
 //   const noise = generateBlueNoiseTexture(64) // a 64 × 64 R8 tile with RepeatWrapping, ranks spread over 0 to 1
 //   const dither = texture(noise, screenCoordinate.xy.div(64)).r

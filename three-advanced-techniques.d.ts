@@ -24,3 +24,5 @@ export * from './simulations/grains/GrainsSimulation.js'
 export * from './simulations/noodles/NoodleSimulation.js'
 export * from './simulations/noodles/WormSimulation.js'
 export * from './simulations/reaction-diffusion/ReactionDiffusionSimulation2D.js'
+
+export * from './utils/GPUTierDetector.js'

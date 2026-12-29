@@ -5,9 +5,9 @@ Advanced three.js WebGPU techniques, written in TSL and shipped as plain ES modu
 ## Layout
 
 - `three-advanced-techniques.js`: the package entry, re-exporting each technique's main module with `export * from`.
-  It re-exports nothing from a `utils/` folder but `rectAreaLTC`, which has a `.d.ts` and stays
-  out of the docs: users import the other helpers by path
-  (`three-advanced-techniques/rendering/motion-blur/utils/CameraVelocity.js`), which `exports` in `package.json` allows.
+  It's the only path users import from (see Conventions). Of the `utils/` helpers it
+  re-exports only those users need, each with a `.d.ts` (`rectAreaLTC`, `GPUTierDetector`). The other helpers are
+  internal. Only `GPUTierDetector` has a docs page.
   `three-advanced-techniques.d.ts` re-exports the main modules' types the same way.
 - `rendering/<technique>/`: one folder per rendering technique (ambient-occlusion, area-light, bloom,
   environment-lighting, motion-blur, precomputed-lighting, screen-space-reflections, taau), with a README on why it's
@@ -23,8 +23,7 @@ Advanced three.js WebGPU techniques, written in TSL and shipped as plain ES modu
 - `scripts/`: the repo's Node scripts (`generate-screenshots.js`, `generate-docs.js`), run through `npm run`, not
   shipped.
 - `utils/`: the examples' `loading.js` (the `<loading-screen>` every page that downloads assets shows), not shipped,
-  and `GPUTierDetector.js`, shipped and imported by path
-  (`three-advanced-techniques/utils/GPUTierDetector.js`). `compileQuad.js`, shipped, is the rendering techniques' shared
+  and `GPUTierDetector.js`, shipped. `compileQuad.js`, shipped, is the rendering techniques' shared
   helper: a helper more than one technique imports lives here, not in each technique's `utils/`. `ControlPanel.js`, not
   shipped, is the demos' control panel.
 - Every demo with a GUI shows a `ControlPanel` (`utils/ControlPanel.js`, styled like the website's example card) of at
@@ -57,13 +56,17 @@ Advanced three.js WebGPU techniques, written in TSL and shipped as plain ES modu
   first, how it works after. Leave graphics jargon out where the sentence works without it (cube faces, mip levels,
   PMREM, texels, σ, bands), or explain it where it first appears. Technique and module names stay as they are.
 - Support only the WebGPU backend: no WebGL fallbacks.
-- Each module opens with a short usage snippet.
+- IMPORTANT: Never tell users to import a subpath (`three-advanced-techniques/...`), anywhere: READMEs, docs, website,
+  `.d.ts` files, usage snippets, release notes or chat. Every import a user writes is from `'three-advanced-techniques'`,
+  even where `exports` in `package.json` allows a path. If users need something the entry doesn't export, export it there
+  first; otherwise it's internal: don't mention it to them.
+- Each module opens with a short usage snippet. An internal helper's imports it relatively (`'./PrefixScan.js'`).
 - IMPORTANT: Each main module (one the package entry re-exports) has a `.d.ts` beside it that declares only its
   public, user-facing API: its exports, constructor options, and the members users read, set or call. Leave out
   internals: `#private` and `_` members, Node lifecycle overrides (`setup`, `updateBefore`, a `setSize` the node calls
   itself) and members the three.js base class already types. When you create or change a main module, update its
   `.d.ts` in the same change, and re-export a new one from `three-advanced-techniques.d.ts`. `utils/` helpers get no
-  `.d.ts`.
+  `.d.ts`, unless the entry exports them.
 - IMPORTANT: A rendering node's constructor and factory take the inputs it can't run without (its nodes and camera)
   as arguments, and every other option in one trailing object: `xeGTAO(depth, camera, { normalNode, radius: 0.5 })`.
   Each option is also a property of the same name that can be changed afterwards (`occlusion.radius = 0.3`): a

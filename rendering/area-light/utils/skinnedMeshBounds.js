@@ -5,7 +5,7 @@ import { Box3, Matrix4, Sphere } from 'three/webgpu'
  * enough to refresh every frame, and a bound on how far a skinned mesh's vertices moved since the last frame.
  *
  *   import { expandByAnimatedObject, getSkinnedBoundingBox, getSkinnedDisplacementBound, updateSkinnedMeshBounds }
- *     from 'three-advanced-techniques/rendering/area-light/utils/skinnedMeshBounds.js'
+ *     from './skinnedMeshBounds.js'
  *
  *   mixer.update(delta)
  *   scene.updateMatrixWorld() // bones, matrixWorld and bindMatrixInverse are read as they are

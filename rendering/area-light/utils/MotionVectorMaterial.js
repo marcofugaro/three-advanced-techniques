@@ -40,7 +40,7 @@ import {
  *
  *   import * as THREE from 'three/webgpu'
  *   import { MotionHistory, MotionVectorMaterial, renderObjectWithSourceAlpha }
- *     from 'three-advanced-techniques/rendering/area-light/utils/MotionVectorMaterial.js'
+ *     from './MotionVectorMaterial.js'
  *
  *   const history = new MotionHistory()
  *   const material = new MotionVectorMaterial(history)

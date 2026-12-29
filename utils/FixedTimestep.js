@@ -3,7 +3,7 @@
  * rate. The time left over carries to the next frame; `alpha` is how far it reaches into the next step, for drawing
  * between the last two steps.
  *
- *   import { FixedTimestep } from 'three-advanced-techniques/utils/FixedTimestep.js'
+ *   import { FixedTimestep } from './FixedTimestep.js'
  *
  *   const timestep = new FixedTimestep({ dt: 1 / 60, maxSteps: 2 })
  *   renderer.setAnimationLoop((time) => {

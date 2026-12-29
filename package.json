@@ -55,6 +55,7 @@
     "utils/executeWorker.js",
     "utils/FixedTimestep.js",
     "utils/gridKeys.js",
+    "utils/GPUTierDetector.d.ts",
     "utils/GPUTierDetector.js",
     "utils/PrefixScan.js",
     "utils/TexturePass.js",

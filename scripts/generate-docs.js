@@ -109,7 +109,7 @@ const entry = ts.createSourceFile(ENTRY, read(ENTRY), ts.ScriptTarget.Latest, tr
 const mainSources = entry.statements
   .filter((s) => ts.isExportDeclaration(s) && !s.exportClause && s.moduleSpecifier)
   .map((s) => posix.normalize(s.moduleSpecifier.text))
-  .filter((source) => !source.includes('/utils/')) // helpers: exported, not documented
+  .filter((source) => !/(^|\/)utils\//.test(source)) // helpers: exported, not documented
 
 // rendering/bloom/BloomNode.js → { id: 'BloomNode', category: 'rendering', technique: 'bloom', folder: 'rendering/bloom' }
 const mains = mainSources.map((source) => {
@@ -1015,7 +1015,7 @@ function parseUtility({ id, module, title, source }) {
       usage: parts.usage,
       outro: parts.outro,
       snippet: snippet ? highlight(snippet) : '',
-      import: `import { ${module} } from '${pkg.name}/${source}'`,
+      import: `import { ${module} } from '${pkg.name}'`,
       declarations: [classDecl],
     },
   }
