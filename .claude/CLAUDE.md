@@ -5,7 +5,7 @@ Advanced three.js WebGPU techniques, written in TSL and shipped as plain ES modu
 ## Layout
 
 - `three-advanced-techniques.js`: the package entry, re-exporting each technique's main module with `export * from`.
-  It's the only path users import from (see Conventions). Of the `utils/` helpers it
+  It's what users import from (see Conventions). Of the `utils/` helpers it
   re-exports only those users need, each with a `.d.ts` (`rectAreaLTC`, `GPUTierDetector`). The other helpers are
   internal. Only `GPUTierDetector` has a docs page.
   `three-advanced-techniques.d.ts` re-exports the main modules' types the same way.
@@ -59,7 +59,8 @@ Advanced three.js WebGPU techniques, written in TSL and shipped as plain ES modu
 - IMPORTANT: Never tell users to import a subpath (`three-advanced-techniques/...`), anywhere: READMEs, docs, website,
   `.d.ts` files, usage snippets, release notes or chat. Every import a user writes is from `'three-advanced-techniques'`,
   even where `exports` in `package.json` allows a path. If users need something the entry doesn't export, export it there
-  first; otherwise it's internal: don't mention it to them.
+  first; otherwise it's internal: don't mention it to them. The one exception is the quickstart's "Import one module"
+  (`website/quickstart.md`), for browsers without a bundler: there the entry would load every module, so keep it.
 - Each module opens with a short usage snippet. An internal helper's imports it relatively (`'./PrefixScan.js'`).
 - IMPORTANT: Always keep the main `README.md` up to date, in the same change: a technique or simulation that is added,
   renamed or removed gets its tile there (screenshot, name, link to its README), and its Usage section must still hold.
