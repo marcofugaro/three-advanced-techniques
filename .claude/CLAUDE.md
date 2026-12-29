@@ -61,6 +61,8 @@ Advanced three.js WebGPU techniques, written in TSL and shipped as plain ES modu
   even where `exports` in `package.json` allows a path. If users need something the entry doesn't export, export it there
   first; otherwise it's internal: don't mention it to them.
 - Each module opens with a short usage snippet. An internal helper's imports it relatively (`'./PrefixScan.js'`).
+- IMPORTANT: Always keep the main `README.md` up to date, in the same change: a technique or simulation that is added,
+  renamed or removed gets its tile there (screenshot, name, link to its README), and its Usage section must still hold.
 - IMPORTANT: Each main module (one the package entry re-exports) has a `.d.ts` beside it that declares only its
   public, user-facing API: its exports, constructor options, and the members users read, set or call. Leave out
   internals: `#private` and `_` members, Node lifecycle overrides (`setup`, `updateBefore`, a `setSize` the node calls

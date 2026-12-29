@@ -44,6 +44,6 @@ And then use it with three.js' [WebGPURenderer](https://threejs.org/docs/#WebGPU
   </tr>
   <tr>
     <td align="center" width="50%"><a href="https://github.com/marcofugaro/three-advanced-techniques/tree/main/simulations/reaction-diffusion#reaction-diffusion"><img src="simulations/reaction-diffusion/index.webp" alt="Reaction Diffusion" width="100%"><br>Reaction Diffusion</a></td>
-    <td width="50%"></td>
+    <td align="center" width="50%"><a href="https://github.com/marcofugaro/three-advanced-techniques/tree/main/simulations/grains#grains"><img src="simulations/grains/index.webp" alt="Grains" width="100%"><br>Grains</a></td>
   </tr>
 </table>
