@@ -518,7 +518,7 @@
         applySettings()
       })
       simulation.add(params, 'cohesion', 0, 1000, 10).name('cohesion (m/s²)').onChange(applySettings)
-      simulation.add(params, 'viscosity', 0, 1000, 10).name('viscosity (1/s)').onChange(applySettings)
+      simulation.add(params, 'viscosity', 0, 800, 10).name('viscosity (1/s)').onChange(applySettings)
       simulation.add(params, 'damping', 0, 10, 0.1).name('air damping (1/s)').onChange(applySettings)
       simulation.add(params, 'substeps', 1, 16, 1).onChange(applySettings)
       simulation.add(params, 'iterations', 1, 8, 1).onChange(applySettings)
@@ -537,8 +537,7 @@
       panel.title('Simulation')
       panel.add(params, 'sand')
       panel.add(params, 'cohesion')
-      panel.add(params, 'friction')
-      panel.add(params, 'timeScale')
+      panel.add(params, 'viscosity')
 
       lab.ready()
     </script>

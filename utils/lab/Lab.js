@@ -32,6 +32,7 @@ import { StatsGPUTimer } from '../StatsGPUTimer.js'
  *
  *   const lab = await Lab.create({ title: 'Noodles', scale: 4 })
  *   lab.addTray()                                     // optional: walls that keep crawlers on the bench
+ *   lab.closeUp(0.2)                                  // optional: a low camera, near what stands mid-bench
  *   const noodles = new NoodleSimulation(dropStrands({ ... }), material, { colliders: lab.colliders })
  *   noodles.ground = lab.ground
  *   lab.add(noodles)                                  // casts and receives shadows
@@ -206,6 +207,17 @@ export class Lab {
     return this
   }
 
+  /**
+   * Brings the camera low and close to what stands at the bench's centre, or as near as a narrow window fits it.
+   *
+   * @param {number} radius - How far it reaches from the centre, m.
+   */
+  closeUp(radius) {
+    const fit = (1.08 * radius) / Math.sin(this.#halfWidth())
+    this.#placeCamera(0.18 * this.scale, 18.6, Math.max(1.47 * this.scale, fit))
+    return this
+  }
+
   /** Runs `handler(delta, time)` every frame, before the render: delta in s, time the frame's timestamp in ms. */
   onFrame(handler) {
     this.#frame.push(handler)
@@ -360,7 +372,6 @@ export class Lab {
 
     const camera = (this.camera = new THREE.PerspectiveCamera(35, 1, 0.02 * scale, 60 * scale))
     const controls = (this.controls = new OrbitControls(camera, renderer.domElement))
-    controls.target.set(0, 0.02 * scale, 0)
     controls.enableDamping = true
     controls.minDistance = 0.25 * scale
     controls.maxDistance = 6 * scale
@@ -533,15 +544,23 @@ export class Lab {
   // Back far enough to see the bench's width, at most 3.6 m × scale (a portrait phone sees the middle).
   #frameBench() {
     const scale = this.scale
-    const half = Math.atan(Math.tan(THREE.MathUtils.degToRad(this.camera.fov) / 2) * this.camera.aspect)
-    const fit = (this.table.width / 2 + 0.15 * scale) / Math.tan(half)
-    const distance = THREE.MathUtils.clamp(fit, 1.7 * scale, 3.6 * scale)
-    const elevation = THREE.MathUtils.degToRad(34)
-    this.camera.position
-      .set(0, Math.sin(elevation), Math.cos(elevation))
-      .multiplyScalar(distance)
-      .add(this.controls.target)
-    this.controls.update()
+    const fit = (this.table.width / 2 + 0.15 * scale) / Math.tan(this.#halfWidth())
+    this.#placeCamera(0.02 * scale, 34, THREE.MathUtils.clamp(fit, 1.7 * scale, 3.6 * scale))
+  }
+
+  // Half the angle the window sees across.
+  #halfWidth() {
+    return Math.atan(Math.tan(THREE.MathUtils.degToRad(this.camera.fov) / 2) * this.camera.aspect)
+  }
+
+  // Aims it `height` over the bench's centre, from `elevation`° up and `distance` away in front.
+  #placeCamera(height, elevation, distance) {
+    const { camera, controls } = this
+    controls.target.set(0, height, 0)
+    camera.position
+      .setFromSphericalCoords(distance, THREE.MathUtils.degToRad(90 - elevation), 0)
+      .add(controls.target)
+    controls.update()
   }
 
   #resize() {

@@ -139,7 +139,7 @@ export const EXAMPLE_CATEGORIES = [
         screenshot: 'simulations/noodles/index.webp',
         technique: 'noodles',
         description:
-          'Long cooked noodles dropped on their ends onto a lab bench, where they buckle, coil and pile up without passing through each other.',
+          'Strands simulated as chains of particles with position-based dynamics. The whole length of a strand is solved at once, and a grid limits collision checks to nearby segments.',
       },
       {
         id: 'worms',
@@ -147,7 +147,8 @@ export const EXAMPLE_CATEGORIES = [
         page: 'simulations/noodles/worms.html',
         screenshot: 'simulations/noodles/worms.webp',
         technique: 'noodles',
-        description: 'Soft, slimy worms built on the noodles squirm in a tray and crawl together into a tangled blob.',
+        description:
+          'Noodles with muscles, which crawl by bending and squeezing their bodies in waves. The muscles are solved in the same pass as the noodle physics, and steering runs only once per frame.',
       },
       {
         id: 'grains',
@@ -156,7 +157,7 @@ export const EXAMPLE_CATEGORIES = [
         screenshot: 'simulations/grains/index.webp',
         technique: 'grains',
         description:
-          'Wet sand poured from a tall, thin column onto a lab bench, where it lands in a soft heap that slowly slumps, from dry to sticky.',
+          'Sand simulated as spheres with position-based dynamics, pulled together when wet. Grains are sorted by position every step, so each one only checks the few around it.',
       },
       {
         id: 'reaction-diffusion',
@@ -165,7 +166,7 @@ export const EXAMPLE_CATEGORIES = [
         screenshot: 'simulations/reaction-diffusion/index.webp',
         technique: 'reaction-diffusion',
         description:
-          'Gray-Scott patterns growing over a sphere as gold ridges on dark glaze, where the mouse paints new growth.',
+          'Gray-Scott reaction-diffusion, two chemicals that spread and react over the surface of any mesh. Only the areas where the pattern is still changing are updated.',
       },
     ],
   },

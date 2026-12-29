@@ -70,19 +70,9 @@
       lab.gui.controllers.find((controller) => controller.property === 'reset')?.name('Start over (R)')
       const paint = () => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)))
 
-      // The sphere rests toward the bench's front, where the camera sees it mid-screen, its ridges' relief clear of the top.
-      const center = new THREE.Vector3(0, RADIUS + 0.004, 0.18)
-
-      // As close as a wide window's camera, so the sphere is as large on a phone, or as near as it fits the width.
-      ;(() => {
-        const { camera, controls } = lab
-        const toCamera = camera.position.clone().sub(controls.target).normalize()
-        const halfWidth = Math.atan(Math.tan(THREE.MathUtils.degToRad(camera.fov / 2)) * camera.aspect)
-        const margin = 1.08
-        const fit = (margin * RADIUS) / Math.sin(halfWidth) + center.clone().sub(controls.target).dot(toCamera)
-        camera.position.copy(controls.target).addScaledVector(toCamera, Math.max(1.7, fit))
-        controls.update()
-      })()
+      // The sphere rests at the bench's centre, its ridges' relief clear of the top.
+      const center = new THREE.Vector3(0, RADIUS + 0.004, 0)
+      lab.closeUp(RADIUS)
 
       // Dark glaze in the grooves, polished gold on the ridges.
       const material = new THREE.MeshStandardNodeMaterial({ name: 'reaction diffusion' })
